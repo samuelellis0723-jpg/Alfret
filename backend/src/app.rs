@@ -8,6 +8,7 @@ use crate::config::ServerConfig;
 use crate::middlewares::ensure_access_token;
 use crate::routes::build_router;
 use crate::services::brain::{BrainOrchestrator, ConfirmationGate, OrchestratorError};
+use crate::services::noca::NocaControllers;
 use crate::services::vault::{ApiHub, VaultGuard, VaultService};
 use crate::services::voice::VoiceService;
 
@@ -28,6 +29,7 @@ pub struct AppState {
     pub hub: ApiHub,
     pub voice: VoiceService,
     pub confirm: Arc<ConfirmationGate>,
+    pub noca: NocaControllers,
     pub router: Arc<RwLock<LlmRouter>>,
     pub secrets: Arc<RwLock<SecretStore>>,
     pub orchestrator: BrainOrchestrator,
@@ -45,6 +47,7 @@ impl AppState {
         let hub = ApiHub::new(&config.vault_root, &config.config_dir);
         let voice = VoiceService::new(&config.models_dir, &config.tts_cache_dir);
         let confirm = Arc::new(ConfirmationGate::new());
+        let noca = NocaControllers::new();
         let router = Arc::new(RwLock::new(llm_router));
         let secrets = Arc::new(RwLock::new(secrets_store));
 
@@ -56,7 +59,8 @@ impl AppState {
             Arc::clone(&confirm),
             Arc::clone(&router),
             Arc::clone(&secrets),
-        )?;
+        )?
+        .with_noca(noca.clone());
 
         Ok(Self {
             config,
@@ -66,6 +70,7 @@ impl AppState {
             hub,
             voice,
             confirm,
+            noca,
             router,
             secrets,
             orchestrator,

@@ -69,7 +69,7 @@ pub async fn confirm_action(
         .confirm
         .resolve_by_id(&conversation_id, action_id, req.approved);
     match decision {
-        GateDecision::Approved(action) => match state.orchestrator.execute_pending_action(&action) {
+        GateDecision::Approved(action) => match state.orchestrator.execute_pending_action(&action).await {
             Ok(message) => {
                 let _ = state
                     .orchestrator

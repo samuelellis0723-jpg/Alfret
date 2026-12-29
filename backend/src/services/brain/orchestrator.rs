@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::config::database::open_and_init_db;
 use crate::services::brain::confirm::{ConfirmationGate, GateDecision, PendingAction};
+use crate::services::noca::{NocaControllers, NocaError, PowerAction};
 use crate::services::vault::{ApiHub, VaultGuard, VaultService, WriteOutcome};
 
 const MAX_TOOL_ROUNDS: usize = 5;
@@ -24,6 +25,8 @@ pub enum OrchestratorError {
     Sqlite(#[from] rusqlite::Error),
     #[error("vault error: {0}")]
     Vault(#[from] crate::services::vault::VaultError),
+    #[error("noca error: {0}")]
+    Noca(#[from] NocaError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -79,6 +82,7 @@ pub struct BrainOrchestrator {
     pub guard: VaultGuard,
     pub hub: ApiHub,
     pub confirm: Arc<ConfirmationGate>,
+    pub noca: NocaControllers,
     pub router: Arc<RwLock<LlmRouter>>,
     pub secrets: Arc<RwLock<SecretStore>>,
 }
@@ -102,9 +106,16 @@ impl BrainOrchestrator {
             guard,
             hub,
             confirm,
+            noca: NocaControllers::new(),
             router,
             secrets,
         })
+    }
+
+    /// Replaces the [`NocaControllers`] bundle used by this orchestrator.
+    pub fn with_noca(mut self, noca: NocaControllers) -> Self {
+        self.noca = noca;
+        self
     }
 
     /// Returns persisted messages for `conv_id` in chronological order.
@@ -133,7 +144,10 @@ impl BrainOrchestrator {
     }
 
     /// Executes an already-approved [`PendingAction`] (e.g. from `ConfirmationGate`).
-    pub fn execute_pending_action(&self, action: &PendingAction) -> Result<String, OrchestratorError> {
+    pub async fn execute_pending_action(
+        &self,
+        action: &PendingAction,
+    ) -> Result<String, OrchestratorError> {
         match action.kind.as_str() {
             "write_vault_note" => {
                 let path = action
@@ -170,6 +184,35 @@ impl BrainOrchestrator {
                     )),
                 }
             }
+            "terminal_exec" => {
+                let extra_secrets = self
+                    .secrets
+                    .read()
+                    .map(|s| s.all_secret_values())
+                    .unwrap_or_default();
+                let out = self
+                    .noca
+                    .terminal
+                    .execute_approved_with_secrets(action, &extra_secrets)
+                    .await?;
+                let code = out
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "señal".to_string());
+                let mut msg = format!("Comando ejecutado (código {code}).");
+                if !out.stdout.is_empty() {
+                    msg.push_str(&format!("\nstdout:\n{}", out.stdout));
+                }
+                if !out.stderr.is_empty() {
+                    msg.push_str(&format!("\nstderr:\n{}", out.stderr));
+                }
+                if out.truncated {
+                    msg.push_str("\n[salida truncada a 16 KiB]");
+                }
+                Ok(msg)
+            }
+            "computer_power" => Ok(self.noca.computer.execute_approved_power(action)?),
+            "computer_input" => Ok(self.noca.computer.execute_approved_input(action)?),
             other => Ok(format!("Acción `{other}` confirmada, sin manejador registrado.")),
         }
     }
@@ -237,7 +280,7 @@ impl BrainOrchestrator {
         // 1. Check ConfirmationGate before calling any LLM.
         match self.confirm.resolve(conv_id, user_message) {
             GateDecision::Approved(action) => {
-                let msg = match self.execute_pending_action(&action) {
+                let msg = match self.execute_pending_action(&action).await {
                     Ok(ok) => ok,
                     Err(err) => format!("Error ejecutando acción confirmada: {err}"),
                 };
@@ -333,6 +376,7 @@ impl BrainOrchestrator {
         }
 
         let mut tools = builtin_vault_tools();
+        tools.extend(builtin_noca_tools());
         tools.extend(self.hub.dynamic_tool_defs());
 
         // 4. Bounded LLM + tool-call loop.
@@ -535,6 +579,76 @@ impl BrainOrchestrator {
                     Err(err) => format!("Error consultando fuente `{source}`: {err}"),
                 }
             }
+            "system_status" => {
+                let status = self.noca.computer.system_status();
+                serde_json::to_string(&status).unwrap_or_default()
+            }
+            "browser_open" => {
+                let url = tc
+                    .arguments
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.noca.browser.open_url(url) {
+                    Ok(msg) => msg,
+                    Err(err) => format!("Error abriendo URL: {err}"),
+                }
+            }
+            "terminal_run" => {
+                let command = tc
+                    .arguments
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let cwd = tc.arguments.get("cwd").and_then(Value::as_str);
+                match self.noca.terminal.prepare_command(command, cwd) {
+                    Ok(pending) => {
+                        let action = self.confirm.propose(conv_id, pending);
+                        let reason = "Ejecución de comando en terminal requiere confirmación explícita".to_string();
+                        let _ = tx
+                            .send(SseEvent::Confirm {
+                                id: action.id,
+                                kind: action.kind,
+                                description: action.description,
+                                path: cwd.unwrap_or_default().to_string(),
+                                reason: reason.clone(),
+                            })
+                            .await;
+                        format!(
+                            "Aprobación requerida para ejecutar comando en terminal ({reason}). Espera la confirmación explícita del usuario."
+                        )
+                    }
+                    Err(err) => format!("Comando rechazado: {err}"),
+                }
+            }
+            "computer_power" => {
+                let raw_action = tc
+                    .arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let Some(power) = PowerAction::parse_str(raw_action) else {
+                    return format!(
+                        "Acción de energía inválida `{raw_action}`. Opciones: lock, suspend, reboot, poweroff."
+                    );
+                };
+                let pending = self.noca.computer.prepare_power_action(power);
+                let action = self.confirm.propose(conv_id, pending);
+                let reason = "Acción de energía del equipo requiere confirmación explícita".to_string();
+                let _ = tx
+                    .send(SseEvent::Confirm {
+                        id: action.id,
+                        kind: action.kind,
+                        description: action.description,
+                        path: String::new(),
+                        reason: reason.clone(),
+                    })
+                    .await;
+                format!(
+                    "Aprobación requerida para {} ({reason}). Espera la confirmación explícita del usuario.",
+                    power.description()
+                )
+            }
             other => format!("Herramienta desconocida: `{other}`"),
         }
     }
@@ -571,6 +685,57 @@ fn builtin_vault_tools() -> Vec<ToolDef> {
             parameters: json!({
                 "type": "object",
                 "properties": {}
+            }),
+        },
+    ]
+}
+
+fn builtin_noca_tools() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "system_status".to_string(),
+            description: "Consulta métricas reales del equipo (CPU, RAM, swap, uptime, hostname y sistema operativo).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        ToolDef {
+            name: "browser_open".to_string(),
+            description: "Abre una URL pública http/https en el navegador del escritorio tras validar protección SSRF.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "URL pública http:// o https://." }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDef {
+            name: "terminal_run".to_string(),
+            description: "Propone ejecutar un comando de terminal. Siempre solicita confirmación explícita del usuario antes de ejecutarse.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Comando de shell a proponer." },
+                    "cwd": { "type": "string", "description": "Directorio de trabajo opcional." }
+                },
+                "required": ["command"]
+            }),
+        },
+        ToolDef {
+            name: "computer_power".to_string(),
+            description: "Propone una acción de energía del equipo (lock, suspend, reboot, poweroff). Siempre requiere confirmación explícita.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["lock", "suspend", "reboot", "poweroff"],
+                        "description": "Acción de energía a proponer."
+                    }
+                },
+                "required": ["action"]
             }),
         },
     ]

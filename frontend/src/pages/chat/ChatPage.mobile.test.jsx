@@ -423,4 +423,71 @@ describe('ChatPage Bottom Sheet móvil (<= 768px)', () => {
     expect(card).toHaveAttribute('data-sheet-mode', 'minimized');
     expect(handle).toHaveAttribute('aria-label', 'Restaurar panel de chat');
   });
+
+  it('mantiene habilitado "Detener Pantalla" mientras un step() de Modo Pantalla está en curso', async () => {
+    let resolveStep;
+    const baseFetch = createBaseFetch();
+    globalThis.fetch = vi.fn((url, opts) => {
+      const path = String(url);
+      if (path.includes('/skydive/status')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            active: false,
+            last_blocked_reason: null,
+            steps_count: 0,
+            last_summary: null,
+          }),
+        });
+      }
+      if (path.includes('/skydive/start')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ active: true, steps_count: 0, last_summary: null }),
+        });
+      }
+      if (path.includes('/skydive/stop')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ active: false, steps_count: 0, last_summary: null }),
+        });
+      }
+      if (path.includes('/skydive/step')) {
+        return new Promise((resolve) => {
+          resolveStep = resolve;
+        });
+      }
+      return baseFetch(url, opts);
+    });
+
+    await renderChat();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Modo Pantalla' }));
+    const stopBtn = await screen.findByRole('button', { name: 'Detener Pantalla' });
+    const analyzeBtn = await screen.findByRole('button', { name: 'Analizar pantalla' });
+
+    fireEvent.click(analyzeBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Analizando…' })).toBeDisabled();
+    });
+    expect(stopBtn).not.toBeDisabled();
+
+    fireEvent.click(stopBtn);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Modo Pantalla' })).toBeInTheDocument();
+    });
+
+    // Un step() tardío tras detener no debe restaurar estado ni resumen obsoleto
+    resolveStep({
+      ok: true,
+      status: 200,
+      json: async () => ({ summary: 'Resumen tardío descartado', blocked: false }),
+    });
+    await Promise.resolve();
+    expect(screen.queryByText('Resumen tardío descartado')).not.toBeInTheDocument();
+  });
 });

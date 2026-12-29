@@ -9,6 +9,7 @@ vi.mock('../services/alfred-service.js', () => ({
 }));
 
 import {
+  getSkydiveStatus,
   startSkydive,
   stopSkydive,
   stepSkydive,
@@ -18,6 +19,12 @@ import useSkydive from './useSkydive.js';
 describe('useSkydive', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    getSkydiveStatus.mockResolvedValue({
+      active: false,
+      last_blocked_reason: null,
+      steps_count: 0,
+      last_summary: null,
+    });
   });
 
   it('start() activa la sesión y step() actualiza lastSummary', async () => {
@@ -113,5 +120,55 @@ describe('useSkydive', () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
     expect(stopSkydive).toHaveBeenCalledTimes(1);
+  });
+
+  it('sincroniza getSkydiveStatus() al montar, enlaza Escape en fase capture y limpia lastSummary al reiniciar', async () => {
+    getSkydiveStatus.mockResolvedValue({
+      active: true,
+      last_blocked_reason: null,
+      steps_count: 2,
+      last_summary: 'Resumen previo restaurado',
+    });
+    stopSkydive.mockResolvedValue({ active: false });
+    startSkydive.mockResolvedValue({
+      active: true,
+      last_blocked_reason: null,
+      steps_count: 0,
+      last_summary: null,
+    });
+
+    const { result } = renderHook(() => useSkydive());
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(getSkydiveStatus).toHaveBeenCalledTimes(1);
+    expect(result.current.active).toBe(true);
+    expect(result.current.lastSummary).toBe('Resumen previo restaurado');
+
+    // Simula un hijo que llama stopPropagation() en fase bubble — capture: true debe interceptar igual
+    const child = document.createElement('input');
+    document.body.appendChild(child);
+    const bubbleBlocker = (ev) => ev.stopPropagation();
+    child.addEventListener('keydown', bubbleBlocker);
+    try {
+      await act(async () => {
+        child.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(stopSkydive).toHaveBeenCalledTimes(1);
+      expect(result.current.active).toBe(false);
+    } finally {
+      child.removeEventListener('keydown', bubbleBlocker);
+      document.body.removeChild(child);
+    }
+
+    // Al reiniciar sesión con last_summary: null, debe limpiar el resumen previo
+    await act(async () => {
+      await result.current.start();
+    });
+    expect(result.current.active).toBe(true);
+    expect(result.current.lastSummary).toBe('');
   });
 });

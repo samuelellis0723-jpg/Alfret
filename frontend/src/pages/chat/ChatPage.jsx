@@ -422,7 +422,7 @@ export default function ChatPage() {
             type="button"
             className={`btn btn-compact${skydive.active ? ' btn-active' : ''}`}
             aria-pressed={skydive.active}
-            disabled={skydive.busy}
+            disabled={!skydive.active && skydive.busy}
             onClick={skydive.active ? skydive.stop : skydive.start}
             title={
               skydive.active

@@ -43,6 +43,7 @@ const SENSITIVE_KEYWORDS: &[&str] = &[
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SkydiveBlocked {
     PasswordFieldActive,
+    AtSpiUnavailable,
     EscapePressed,
     MouseMoved { distance_px: f64 },
 }
@@ -52,6 +53,7 @@ impl SkydiveBlocked {
     pub fn code(&self) -> &'static str {
         match self {
             Self::PasswordFieldActive => "password_field_active",
+            Self::AtSpiUnavailable => "atspi_unavailable",
             Self::EscapePressed => "escape_pressed",
             Self::MouseMoved { .. } => "mouse_moved",
         }
@@ -64,6 +66,10 @@ impl std::fmt::Display for SkydiveBlocked {
             Self::PasswordFieldActive => write!(
                 f,
                 "Captura bloqueada: campo de contraseña o gestor de claves activo."
+            ),
+            Self::AtSpiUnavailable => write!(
+                f,
+                "Captura bloqueada: AT-SPI no está disponible para verificar campos de contraseña."
             ),
             Self::EscapePressed => {
                 write!(f, "Modo Pantalla detenido por la tecla Escape.")
@@ -127,6 +133,7 @@ pub struct SkydiveStepResult {
 #[derive(Debug, Default)]
 struct SkydiveInner {
     active: bool,
+    session_id: u64,
     anchor: Option<(i16, i16)>,
     last_blocked_reason: Option<String>,
     steps_count: u64,
@@ -164,7 +171,8 @@ impl SkydiveSession {
         self
     }
 
-    /// Blocks screen capture whenever AT-SPI reports a password field or password manager.
+    /// Blocks screen capture whenever AT-SPI reports a password field, password manager,
+    /// or returns no verifiable focus/window metadata (fail-closed privacy guard).
     pub fn guard_frame(tree: &AtSpiSummary) -> Result<(), SkydiveBlocked> {
         let role = tree.focused_role.to_lowercase();
         if role.contains("password") {
@@ -176,6 +184,14 @@ impl SkydiveSession {
             if SENSITIVE_KEYWORDS.iter().any(|kw| lowered.contains(kw)) {
                 return Err(SkydiveBlocked::PasswordFieldActive);
             }
+        }
+
+        if tree.focused_role.trim().is_empty()
+            && tree.focused_name.trim().is_empty()
+            && tree.window_title.trim().is_empty()
+            && tree.app_name.trim().is_empty()
+        {
+            return Err(SkydiveBlocked::AtSpiUnavailable);
         }
 
         Ok(())
@@ -209,6 +225,7 @@ impl SkydiveSession {
     pub fn start_with_anchor(&self, anchor: Option<(i16, i16)>) -> SkydiveStatus {
         let mut inner = self.lock_inner();
         inner.active = true;
+        inner.session_id = inner.session_id.wrapping_add(1);
         inner.anchor = anchor;
         inner.last_blocked_reason = None;
         inner.steps_count = 0;
@@ -232,12 +249,17 @@ impl SkydiveSession {
 
     /// Captures a safe PNG frame ONLY after verifying active state, Esc/mouse brake, and AT-SPI password guard.
     pub async fn capture_safe(&self) -> Result<SkydiveFrame, SkydiveError> {
-        let initial_anchor = {
+        let (frame, _) = self.capture_safe_for_session().await?;
+        Ok(frame)
+    }
+
+    async fn capture_safe_for_session(&self) -> Result<(SkydiveFrame, u64), SkydiveError> {
+        let (step_session_id, initial_anchor) = {
             let inner = self.lock_inner();
             if !inner.active {
                 return Err(SkydiveError::NotActive);
             }
-            inner.anchor
+            (inner.session_id, inner.anchor)
         };
 
         // Step 1: check X11 brake off the Tokio worker thread before inspecting/capturing.
@@ -246,30 +268,31 @@ impl SkydiveSession {
             .map_err(|e| SkydiveError::Capture(format!("error interno en tarea de freno: {e}")))?;
 
         match brake_probe {
-            Some(Err(reason)) => {
-                self.abort_with_block(&reason);
+            Some(Err(SkydiveError::Blocked(reason))) => {
+                self.abort_with_block_for(step_session_id, &reason);
                 return Err(SkydiveError::Blocked(reason));
             }
+            Some(Err(err)) => return Err(err),
             Some(Ok(Some(pos))) if initial_anchor.is_none() => {
                 let mut inner = self.lock_inner();
-                if inner.active && inner.anchor.is_none() {
+                if inner.active && inner.session_id == step_session_id && inner.anchor.is_none() {
                     inner.anchor = Some(pos);
                 }
             }
             _ => {}
         }
 
-        // Step 2: check AT-SPI focus BEFORE touching the X11 framebuffer.
+        // Step 2: check AT-SPI focus BEFORE touching the X11 framebuffer (fails closed if empty/unavailable).
         let atspi = self.computer.inspect_atspi_focus().await;
         if let Err(reason) = Self::guard_frame(&atspi) {
-            self.abort_with_block(&reason);
+            self.abort_with_block_for(step_session_id, &reason);
             return Err(SkydiveError::Blocked(reason));
         }
 
-        // Step 3: re-verify session is still active after awaiting AT-SPI.
+        // Step 3: re-verify the exact same session is still active after awaiting AT-SPI.
         let anchor_for_capture = {
             let inner = self.lock_inner();
-            if !inner.active {
+            if !inner.active || inner.session_id != step_session_id {
                 return Err(SkydiveError::NotActive);
             }
             inner.anchor
@@ -283,25 +306,28 @@ impl SkydiveSession {
         let (png_bytes, png_base64, width, height) = match capture {
             Ok(frame) => frame,
             Err(SkydiveError::Blocked(reason)) => {
-                self.abort_with_block(&reason);
+                self.abort_with_block_for(step_session_id, &reason);
                 return Err(SkydiveError::Blocked(reason));
             }
             Err(err) => return Err(err),
         };
 
-        Ok(SkydiveFrame {
-            png_bytes,
-            png_base64,
-            width,
-            height,
-            atspi,
-            captured_at: Utc::now().to_rfc3339(),
-        })
+        Ok((
+            SkydiveFrame {
+                png_bytes,
+                png_base64,
+                width,
+                height,
+                atspi,
+                captured_at: Utc::now().to_rfc3339(),
+            },
+            step_session_id,
+        ))
     }
 
     /// Runs one safe capture + redacted metadata/LLM step.
     pub async fn step(&self, prompt: Option<&str>) -> Result<SkydiveStepResult, SkydiveError> {
-        let frame = self.capture_safe().await?;
+        let (frame, step_session_id) = self.capture_safe_for_session().await?;
         let extra_secrets = self.collect_secrets();
 
         let redacted_atspi = AtSpiSummary {
@@ -334,14 +360,7 @@ impl SkydiveSession {
             )
         });
 
-        {
-            let mut inner = self.lock_inner();
-            if !inner.active {
-                return Err(SkydiveError::NotActive);
-            }
-            inner.steps_count = inner.steps_count.saturating_add(1);
-            inner.last_summary = Some(summary.clone());
-        }
+        self.commit_step_result(step_session_id, &summary)?;
 
         Ok(SkydiveStepResult {
             summary,
@@ -359,11 +378,23 @@ impl SkydiveSession {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn abort_with_block(&self, reason: &SkydiveBlocked) {
+    fn abort_with_block_for(&self, step_session_id: u64, reason: &SkydiveBlocked) {
         let mut inner = self.lock_inner();
-        inner.active = false;
-        inner.anchor = None;
-        inner.last_blocked_reason = Some(reason.code().to_string());
+        if inner.active && inner.session_id == step_session_id {
+            inner.active = false;
+            inner.anchor = None;
+            inner.last_blocked_reason = Some(reason.code().to_string());
+        }
+    }
+
+    fn commit_step_result(&self, step_session_id: u64, summary: &str) -> Result<(), SkydiveError> {
+        let mut inner = self.lock_inner();
+        if !inner.active || inner.session_id != step_session_id {
+            return Err(SkydiveError::NotActive);
+        }
+        inner.steps_count = inner.steps_count.saturating_add(1);
+        inner.last_summary = Some(summary.to_string());
+        Ok(())
     }
 
     fn collect_secrets(&self) -> Vec<String> {
@@ -499,21 +530,39 @@ fn deterministic_summary(
 
 fn probe_x11_brake(
     anchor: Option<(i16, i16)>,
-) -> Option<Result<Option<(i16, i16)>, SkydiveBlocked>> {
+) -> Option<Result<Option<(i16, i16)>, SkydiveError>> {
+    // If X11 itself cannot be reached, return None so AT-SPI guard_frame still runs before capture fails.
     let (conn, screen_num) = x11rb::connect(None).ok()?;
-    let root = conn.setup().roots.get(screen_num)?.root;
-    let esc = query_escape_pressed(&conn).unwrap_or(false);
-    let current = query_pointer_position(&conn, root).ok();
-
+    let Some(root) = conn.setup().roots.get(screen_num).map(|s| s.root) else {
+        return Some(Err(SkydiveError::Capture(
+            "pantalla X11 no encontrada".to_string(),
+        )));
+    };
+    let esc = match query_escape_pressed(&conn) {
+        Ok(pressed) => pressed,
+        Err(err) => {
+            return Some(Err(SkydiveError::Capture(format!(
+                "no se pudo verificar tecla Escape: {err}"
+            ))));
+        }
+    };
     if esc {
-        return Some(Err(SkydiveBlocked::EscapePressed));
+        return Some(Err(SkydiveError::Blocked(SkydiveBlocked::EscapePressed)));
     }
-    if let (Some(a), Some(c)) = (anchor, current) {
-        if let Err(blocked) = SkydiveSession::check_brake(a, c, false) {
-            return Some(Err(blocked));
+    let current = match query_pointer_position(&conn, root) {
+        Ok(pos) => pos,
+        Err(err) => {
+            return Some(Err(SkydiveError::Capture(format!(
+                "no se pudo verificar posición del ratón: {err}"
+            ))));
+        }
+    };
+    if let Some(a) = anchor {
+        if let Err(blocked) = SkydiveSession::check_brake(a, current, false) {
+            return Some(Err(SkydiveError::Blocked(blocked)));
         }
     }
-    Some(Ok(current))
+    Some(Ok(Some(current)))
 }
 
 fn query_pointer_position(conn: &RustConnection, root: u32) -> Result<(i16, i16), NocaError> {
@@ -573,16 +622,26 @@ fn capture_x11_png(
         .ok_or_else(|| SkydiveError::Capture("pantalla X11 no encontrada".to_string()))?;
     let root = screen.root;
 
-    // Re-check brake on this exact connection right before touching the framebuffer.
-    let esc = query_escape_pressed(&conn).unwrap_or(false);
+    // Re-check brake strictly on this exact connection right before touching the framebuffer.
+    let esc = query_escape_pressed(&conn).map_err(|err| {
+        SkydiveError::Capture(format!(
+            "no se pudo verificar tecla Escape antes de capturar: {err}"
+        ))
+    })?;
     if esc {
         return Err(SkydiveError::Blocked(SkydiveBlocked::EscapePressed));
     }
-    if let Some(anchor_pos) = anchor {
-        if let Ok(curr_pos) = query_pointer_position(&conn, root) {
-            SkydiveSession::check_brake(anchor_pos, curr_pos, false)?;
-        }
-    }
+    let Some(anchor_pos) = anchor else {
+        return Err(SkydiveError::Capture(
+            "no hay ancla inicial del ratón para verificar el freno de emergencia".to_string(),
+        ));
+    };
+    let curr_pos = query_pointer_position(&conn, root).map_err(|err| {
+        SkydiveError::Capture(format!(
+            "no se pudo verificar posición del ratón antes de capturar: {err}"
+        ))
+    })?;
+    SkydiveSession::check_brake(anchor_pos, curr_pos, false)?;
 
     let width = u32::from(screen.width_in_pixels);
     let height = u32::from(screen.height_in_pixels);
@@ -827,5 +886,56 @@ mod tests {
         assert_eq!(info.width, 800);
         assert_eq!(info.height, 2);
         assert_eq!(&out_buf[0..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn guard_frame_fails_closed_on_empty_atspi_summary() {
+        assert_eq!(
+            SkydiveSession::guard_frame(&AtSpiSummary::default()),
+            Err(SkydiveBlocked::AtSpiUnavailable)
+        );
+        let whitespace = AtSpiSummary {
+            focused_role: "   ".to_string(),
+            focused_name: "\t".to_string(),
+            window_title: "\n".to_string(),
+            app_name: " ".to_string(),
+        };
+        assert_eq!(
+            SkydiveSession::guard_frame(&whitespace),
+            Err(SkydiveBlocked::AtSpiUnavailable)
+        );
+    }
+
+    #[test]
+    fn stale_session_id_cannot_commit_or_abort_restarted_session() {
+        let session = SkydiveSession::new(ComputerController::new());
+        session.start_with_anchor(Some((10, 10)));
+        let old_id = session.lock_inner().session_id;
+
+        // Simulate stop -> immediate restart while an older step() is still in flight.
+        session.stop();
+        session.start_with_anchor(Some((20, 20)));
+        let new_id = session.lock_inner().session_id;
+        assert_ne!(old_id, new_id);
+
+        assert!(matches!(
+            session.commit_step_result(old_id, "Resumen obsoleto"),
+            Err(SkydiveError::NotActive)
+        ));
+        session.abort_with_block_for(old_id, &SkydiveBlocked::EscapePressed);
+
+        let status = session.status();
+        assert!(status.active);
+        assert_eq!(status.steps_count, 0);
+        assert_eq!(status.last_summary, None);
+        assert_eq!(status.last_blocked_reason, None);
+
+        // Current session commits normally.
+        session
+            .commit_step_result(new_id, "Resumen vigente")
+            .expect("current session should commit");
+        let updated = session.status();
+        assert_eq!(updated.steps_count, 1);
+        assert_eq!(updated.last_summary.as_deref(), Some("Resumen vigente"));
     }
 }

@@ -108,6 +108,21 @@ fn skydive_aborts_frame_when_password_field_is_focused() {
         app_name: "obsidian".to_string(),
     };
     assert_eq!(SkydiveSession::guard_frame(&safe), Ok(()));
+
+    // Fail closed when AT-SPI is unavailable, timed out, or returns blank metadata.
+    assert_eq!(
+        SkydiveSession::guard_frame(&AtSpiSummary::default()),
+        Err(SkydiveBlocked::AtSpiUnavailable)
+    );
+    assert_eq!(
+        SkydiveSession::guard_frame(&AtSpiSummary {
+            focused_role: "  ".to_string(),
+            focused_name: String::new(),
+            window_title: "\t".to_string(),
+            app_name: "\n".to_string(),
+        }),
+        Err(SkydiveBlocked::AtSpiUnavailable)
+    );
 }
 
 #[test]

@@ -2,7 +2,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use alfred_edge::hardware::HardwareController;
-use alfred_edge::ws_client::{log_line, run_daemon, EdgeConfig, DEFAULT_ENV_FILE};
+use alfred_edge::offline::OfflineSentinel;
+use alfred_edge::ws_client::{
+    log_line, resolve_offline_db_path, run_daemon_with_sentinel, EdgeConfig, DEFAULT_ENV_FILE,
+};
 
 #[tokio::main]
 async fn main() {
@@ -46,6 +49,18 @@ async fn main() {
         }
     };
 
+    let db_path = resolve_offline_db_path(&env_path);
+    let sentinel = match OfflineSentinel::open(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            log_line(&format!(
+                "[alfred-edge] offline sentinel error ({}): {err}",
+                db_path.display()
+            ));
+            std::process::exit(1);
+        }
+    };
+
     let hw = Arc::new(HardwareController::new());
-    run_daemon(config, hw).await;
+    run_daemon_with_sentinel(config, hw, sentinel, env_path).await;
 }

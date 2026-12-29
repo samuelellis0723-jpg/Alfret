@@ -44,9 +44,13 @@ name = "alfred-edge"
 version = "0.1.0"
 dependencies = [
  "alfred-core",
+ "alfred-server",
+ "axum",
  "base64 0.22.1",
  "futures-util",
  "regex",
+ "reqwest",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
@@ -1817,6 +1821,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",

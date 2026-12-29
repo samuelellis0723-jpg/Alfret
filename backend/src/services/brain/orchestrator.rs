@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::config::database::open_and_init_db;
 use crate::services::brain::confirm::{ConfirmationGate, GateDecision, PendingAction};
+use crate::services::integrations::{CalendarClient, GmailClient, IntegrationError, WebTools};
 use crate::services::noca::{NocaControllers, NocaError, PowerAction};
 use crate::services::vault::{ApiHub, VaultGuard, VaultService, WriteOutcome};
 
@@ -28,6 +29,8 @@ pub enum OrchestratorError {
     Vault(#[from] crate::services::vault::VaultError),
     #[error("noca error: {0}")]
     Noca(#[from] NocaError),
+    #[error("integration error: {0}")]
+    Integration(#[from] IntegrationError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -84,6 +87,7 @@ pub struct BrainOrchestrator {
     pub hub: ApiHub,
     pub confirm: Arc<ConfirmationGate>,
     pub noca: NocaControllers,
+    pub web: WebTools,
     pub router: Arc<RwLock<LlmRouter>>,
     pub secrets: Arc<RwLock<SecretStore>>,
 }
@@ -108,6 +112,7 @@ impl BrainOrchestrator {
             hub,
             confirm,
             noca: NocaControllers::new(),
+            web: WebTools::new(),
             router,
             secrets,
         })
@@ -117,6 +122,21 @@ impl BrainOrchestrator {
     pub fn with_noca(mut self, noca: NocaControllers) -> Self {
         self.noca = noca;
         self
+    }
+
+    /// Replaces the [`WebTools`] client used by this orchestrator.
+    pub fn with_web(mut self, web: WebTools) -> Self {
+        self.web = web;
+        self
+    }
+
+    /// Returns all tool definitions exposed to the LLM router for the current state.
+    pub fn tool_defs(&self) -> Vec<ToolDef> {
+        let mut tools = builtin_vault_tools();
+        tools.extend(builtin_noca_tools());
+        tools.extend(builtin_integration_tools());
+        tools.extend(self.hub.dynamic_tool_defs());
+        tools
     }
 
     /// Returns persisted messages for `conv_id` in chronological order.
@@ -239,6 +259,20 @@ impl BrainOrchestrator {
                 .map_err(|_| NocaError::Timeout(NOCA_BLOCKING_TIMEOUT.as_secs()))?
                 .map_err(|e| NocaError::Execution(format!("error en tarea bloqueante: {e}")))??;
                 Ok(res)
+            }
+            "gmail_send" => {
+                let gmail_opt = self
+                    .secrets
+                    .read()
+                    .ok()
+                    .and_then(|s| GmailClient::from_secrets(&s));
+                let Some(gmail) = gmail_opt else {
+                    return Ok(
+                        "Gmail no está configurado actualmente; no se envió el correo.".to_string(),
+                    );
+                };
+                let msg = gmail.execute_approved_send(action).await?;
+                Ok(msg)
             }
             other => Ok(format!("Acción `{other}` confirmada, sin manejador registrado.")),
         }
@@ -402,9 +436,7 @@ impl BrainOrchestrator {
             }
         }
 
-        let mut tools = builtin_vault_tools();
-        tools.extend(builtin_noca_tools());
-        tools.extend(self.hub.dynamic_tool_defs());
+        let tools = self.tool_defs();
 
         // 4. Bounded LLM + tool-call loop.
         let mut final_assistant_text = String::new();
@@ -688,6 +720,130 @@ impl BrainOrchestrator {
                     power.description()
                 )
             }
+            "web_search" => {
+                let query = tc
+                    .arguments
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let max_results = tc
+                    .arguments
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(5);
+                match self.web.search(query, max_results).await {
+                    Ok(results) => serde_json::to_string(&results).unwrap_or_default(),
+                    Err(err) => format!("Error en búsqueda web: {err}"),
+                }
+            }
+            "web_fetch_markdown" => {
+                let url = tc
+                    .arguments
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.web.fetch_markdown(url).await {
+                    Ok(page) => serde_json::to_string(&page).unwrap_or_default(),
+                    Err(err) => format!("Error leyendo página web: {err}"),
+                }
+            }
+            "get_weather" => {
+                let location = tc
+                    .arguments
+                    .get("location")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.web.weather(location).await {
+                    Ok(report) => serde_json::to_string(&report).unwrap_or_default(),
+                    Err(err) => format!("Error consultando clima: {err}"),
+                }
+            }
+            "gmail_list_recent" => {
+                let gmail_opt = self
+                    .secrets
+                    .read()
+                    .ok()
+                    .and_then(|s| GmailClient::from_secrets(&s));
+                let Some(gmail) = gmail_opt else {
+                    return "Gmail no está configurado. Configura GMAIL_ADDRESS y GMAIL_APP_PASSWORD en Ajustes (/v1/alfred/keys) para activar el correo.".to_string();
+                };
+                let limit = tc
+                    .arguments
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(10);
+                match gmail.list_recent(limit).await {
+                    Ok(items) => serde_json::to_string(&items).unwrap_or_default(),
+                    Err(err) => format!("Error consultando Gmail: {err}"),
+                }
+            }
+            "gmail_prepare_send" => {
+                let (gmail_opt, extra_secrets) = match self.secrets.read() {
+                    Ok(s) => (GmailClient::from_secrets(&s), s.all_secret_values()),
+                    Err(_) => (None, Vec::new()),
+                };
+                let Some(gmail) = gmail_opt else {
+                    return "Gmail no está configurado. Configura GMAIL_ADDRESS y GMAIL_APP_PASSWORD en Ajustes (/v1/alfred/keys) para enviar correos.".to_string();
+                };
+                let to = tc
+                    .arguments
+                    .get("to")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let subject = tc
+                    .arguments
+                    .get("subject")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let body = tc
+                    .arguments
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match gmail.prepare_send_with_secrets(to, subject, body, &extra_secrets) {
+                    Ok(pending) => {
+                        let action = self.confirm.propose(conv_id, pending);
+                        let reason =
+                            "El envío de correo electrónico requiere confirmación explícita"
+                                .to_string();
+                        let safe_to = SafetyGuard::redact_with_secrets(to.trim(), &extra_secrets);
+                        let _ = tx
+                            .send(SseEvent::Confirm {
+                                id: action.id,
+                                kind: action.kind,
+                                description: action.description,
+                                path: safe_to.clone(),
+                                reason: reason.clone(),
+                            })
+                            .await;
+                        format!(
+                            "Aprobación requerida para enviar correo a {safe_to} ({reason}). Espera la confirmación explícita del usuario."
+                        )
+                    }
+                    Err(err) => format!("Correo rechazado: {err}"),
+                }
+            }
+            "calendar_upcoming" => {
+                let cal_opt = self
+                    .secrets
+                    .read()
+                    .ok()
+                    .and_then(|s| CalendarClient::from_secrets(&s));
+                let Some(cal) = cal_opt else {
+                    return "Google Calendar no está configurado. Configura una URL pública válida en CALENDAR_ICS_URL desde Ajustes (/v1/alfred/keys) para activar el calendario.".to_string();
+                };
+                let days_ahead = tc
+                    .arguments
+                    .get("days_ahead")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(7);
+                match cal.upcoming_events(days_ahead).await {
+                    Ok(events) => serde_json::to_string(&events).unwrap_or_default(),
+                    Err(err) => format!("Error consultando calendario: {err}"),
+                }
+            }
             other => format!("Herramienta desconocida: `{other}`"),
         }
     }
@@ -775,6 +931,78 @@ fn builtin_noca_tools() -> Vec<ToolDef> {
                     }
                 },
                 "required": ["action"]
+            }),
+        },
+    ]
+}
+
+fn builtin_integration_tools() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "web_search".to_string(),
+            description: "Busca en la web mediante DuckDuckGo HTML sin API key.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Términos de búsqueda." },
+                    "max_results": { "type": "integer", "description": "Máximo de resultados (1-10)." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDef {
+            name: "web_fetch_markdown".to_string(),
+            description: "Descarga una URL pública http/https con protección SSRF y devuelve su contenido en Markdown limpio y redactado.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "URL pública http:// o https://." }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDef {
+            name: "get_weather".to_string(),
+            description: "Consulta el clima actual y pronóstico de 5 días mediante Open-Meteo sin API key.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "location": { "type": "string", "description": "Ciudad o ubicación a consultar." }
+                },
+                "required": ["location"]
+            }),
+        },
+        ToolDef {
+            name: "gmail_list_recent".to_string(),
+            description: "Lista correos recientes de Gmail en modo solo lectura si Gmail está configurado.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "Cantidad de correos recientes (1-25)." }
+                }
+            }),
+        },
+        ToolDef {
+            name: "gmail_prepare_send".to_string(),
+            description: "Prepara el envío de un correo por Gmail. Siempre solicita confirmación explícita del usuario antes de enviarse.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string", "description": "Dirección de correo del destinatario." },
+                    "subject": { "type": "string", "description": "Asunto del correo." },
+                    "body": { "type": "string", "description": "Cuerpo del mensaje en texto plano." }
+                },
+                "required": ["to", "subject", "body"]
+            }),
+        },
+        ToolDef {
+            name: "calendar_upcoming".to_string(),
+            description: "Consulta los próximos eventos desde CALENDAR_ICS_URL si Google Calendar está configurado.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "days_ahead": { "type": "integer", "description": "Días hacia adelante a consultar (por defecto 7)." }
+                }
             }),
         },
     ]

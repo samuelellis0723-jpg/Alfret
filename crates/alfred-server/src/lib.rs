@@ -1,1 +1,2 @@
-//! Alfred server library stub.
+pub mod config;
+pub mod vault;

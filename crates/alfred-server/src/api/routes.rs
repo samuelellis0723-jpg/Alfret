@@ -175,6 +175,10 @@ fn default_conv_id() -> String {
     "default".to_string()
 }
 
+fn default_brain_conv_id() -> String {
+    "brain".to_string()
+}
+
 async fn chat_stream(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatStreamReq>,
@@ -232,14 +236,17 @@ async fn confirm_action(
     Path(conversation_id): Path<String>,
     Json(req): Json<ConfirmReq>,
 ) -> Response {
-    let decision = if let Some(action_id) = req.action_id.as_deref() {
-        state
-            .confirm
-            .resolve_by_id(&conversation_id, action_id, req.approved)
-    } else {
-        let phrase = if req.approved { "sí" } else { "no" };
-        state.confirm.resolve(&conversation_id, phrase)
+    let Some(action_id) = req
+        .action_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return api_error(StatusCode::BAD_REQUEST, "action_id is required");
     };
+    let decision = state
+        .confirm
+        .resolve_by_id(&conversation_id, action_id, req.approved);
     match decision {
         crate::brain::GateDecision::Approved(action) => {
             match state.orchestrator.execute_pending_action(&action) {
@@ -319,8 +326,11 @@ async fn write_brain_note(
         Ok(WriteOutcome::RequiresApproval { path, reason }) => {
             let conv_id = req
                 .conversation_id
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(default_conv_id);
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(default_brain_conv_id);
             let action = state.confirm.propose(
                 &conv_id,
                 crate::brain::PendingAction::new(

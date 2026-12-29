@@ -182,7 +182,7 @@ export function readBrainNote(path) {
   return requestJson(`/v1/alfred/brain/note?path=${encodeURIComponent(path)}`);
 }
 
-export async function writeBrainNote({ path, content, conversationId = 'default' }) {
+export async function writeBrainNote({ path, content, conversationId = 'brain' }) {
   const response = await fetch('/v1/alfred/brain/note', {
     method: 'POST',
     headers: buildHeaders({ 'Content-Type': 'application/json' }),

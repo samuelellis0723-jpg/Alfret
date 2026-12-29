@@ -368,8 +368,8 @@ impl<S> SseParserState<S> {
             let arguments = if partial.arguments.trim().is_empty() {
                 Value::Object(Default::default())
             } else {
-                serde_json::from_str::<Value>(&partial.arguments)
-                    .unwrap_or_else(|_| Value::String(partial.arguments))
+                let parsed = serde_json::from_str::<Value>(&partial.arguments);
+                parsed.unwrap_or(Value::String(partial.arguments))
             };
             self.pending.push_back(Ok(LlmDelta::ToolCall(ToolCall {
                 id: partial.id,

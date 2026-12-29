@@ -266,6 +266,78 @@ async fn brain_note_never_bypasses_confirmation_gate_even_with_approved_true() {
 }
 
 #[tokio::test]
+async fn confirm_endpoint_requires_non_empty_action_id_and_defaults_brain_conversation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state = test_state(&tmp);
+    let perfil_path = state.config.vault_root.join("10-Usuario/Perfil.md");
+    let before = fs::read_to_string(&perfil_path).expect("read before");
+    let app = build_app(state);
+
+    // Omitting conversation_id on /v1/alfred/brain/note must isolate under "brain".
+    let mut write_req = Request::builder()
+        .method("POST")
+        .uri("/v1/alfred/brain/note")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "path": "10-Usuario/Perfil.md",
+                "content": "# Cambio pendiente"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    write_req.extensions_mut().insert(loopback_connect_info());
+
+    let write_resp = app.clone().oneshot(write_req).await.unwrap();
+    assert_eq!(write_resp.status(), StatusCode::ACCEPTED);
+    let bytes = write_resp.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["conversation_id"], "brain");
+    let action_id = body["action_id"].as_str().expect("action_id").to_string();
+
+    // Missing action_id -> 400 Bad Request
+    let mut missing_req = Request::builder()
+        .method("POST")
+        .uri("/v1/alfred/confirm/brain")
+        .header("Content-Type", "application/json")
+        .body(Body::from(json!({ "approved": true }).to_string()))
+        .unwrap();
+    missing_req.extensions_mut().insert(loopback_connect_info());
+    let missing_resp = app.clone().oneshot(missing_req).await.unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Blank action_id -> 400 Bad Request
+    let mut blank_req = Request::builder()
+        .method("POST")
+        .uri("/v1/alfred/confirm/brain")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({ "approved": true, "action_id": "   " }).to_string(),
+        ))
+        .unwrap();
+    blank_req.extensions_mut().insert(loopback_connect_info());
+    let blank_resp = app.clone().oneshot(blank_req).await.unwrap();
+    assert_eq!(blank_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Note must still be unmodified after rejected confirmation calls.
+    assert_eq!(fs::read_to_string(&perfil_path).unwrap(), before);
+
+    // Valid action_id -> 200 OK
+    let mut ok_req = Request::builder()
+        .method("POST")
+        .uri("/v1/alfred/confirm/brain")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({ "approved": true, "action_id": action_id }).to_string(),
+        ))
+        .unwrap();
+    ok_req.extensions_mut().insert(loopback_connect_info());
+    let ok_resp = app.oneshot(ok_req).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(fs::read_to_string(&perfil_path).unwrap(), "# Cambio pendiente");
+}
+
+#[tokio::test]
 async fn keys_endpoint_handles_empty_gmail_calendar_and_reloads_llm_router() {
     let tmp = TempDir::new().expect("tempdir");
     let state = test_state(&tmp);

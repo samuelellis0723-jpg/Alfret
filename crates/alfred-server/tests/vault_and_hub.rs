@@ -305,3 +305,106 @@ async fn api_hub_skills_plugins_and_custom_sources_crud() {
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "query_custom_api");
 }
+
+#[test]
+fn vault_guard_blocks_internal_symlink_bypass() {
+    use std::os::unix::fs::symlink;
+
+    let temp = setup_test_vault();
+    fs::create_dir_all(temp.path().join("00-Capturas")).unwrap();
+    symlink(
+        "../10-Usuario/Perfil.md",
+        temp.path().join("00-Capturas/alias.md"),
+    )
+    .unwrap();
+    symlink("../10-Usuario", temp.path().join("00-Capturas/user_link")).unwrap();
+
+    let guard = VaultGuard::new(temp.path());
+    let file_alias = guard
+        .write_note("00-Capturas/alias.md", "hack", false)
+        .unwrap();
+    match file_alias {
+        WriteOutcome::RequiresApproval { path, .. } => {
+            assert_eq!(path, "10-Usuario/Perfil.md");
+        }
+        other => panic!("expected RequiresApproval for internal symlink, got {other:?}"),
+    }
+
+    let dir_alias = guard
+        .write_note("00-Capturas/user_link/nueva.md", "hack", false)
+        .unwrap();
+    match dir_alias {
+        WriteOutcome::RequiresApproval { path, .. } => {
+            assert_eq!(path, "10-Usuario/nueva.md");
+        }
+        other => panic!("expected RequiresApproval for directory symlink, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn local_dir_ignores_escaping_symlinks_loops_and_redacts_secrets() {
+    use std::os::unix::fs::symlink;
+
+    let temp_vault = setup_test_vault();
+    let temp_cfg = TempDir::new().unwrap();
+    let local_data = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+
+    let outside_secret = outside.path().join("leak.md");
+    fs::write(&outside_secret, "escape_marker TOP_SECRET_OUTSIDE_DATA").unwrap();
+    symlink(&outside_secret, local_data.path().join("escape.md")).unwrap();
+    symlink(local_data.path(), local_data.path().join("loop_dir")).unwrap();
+
+    fs::write(
+        local_data.path().join("notas.md"),
+        "Mi clave de prueba es sk-or-v1-secret12345678901234567890",
+    )
+    .unwrap();
+
+    let hub = ApiHub::new(temp_vault.path(), temp_cfg.path());
+    let dir_src = hub
+        .create_source(SourceCreate {
+            name: "Local Safe".to_string(),
+            kind: Some(SourceKind::LocalDir),
+            url: local_data.path().to_string_lossy().to_string(),
+            method: None,
+            description: None,
+            auth_header: None,
+            auth_value: None,
+            enabled: Some(true),
+        })
+        .unwrap();
+
+    let escape_res = hub
+        .query_source(&dir_src.id, "escape_marker", false)
+        .await
+        .unwrap();
+    assert!(!escape_res.data.contains("TOP_SECRET_OUTSIDE_DATA"));
+    assert!(escape_res.data.contains("No matches"));
+
+    let list_res = hub.query_source(&dir_src.id, "", false).await.unwrap();
+    assert!(!list_res.data.contains("escape.md"));
+    assert!(!list_res.data.contains("loop_dir"));
+
+    let secret_res = hub.query_source(&dir_src.id, "clave", false).await.unwrap();
+    assert!(!secret_res.data.contains("secret12345678901234567890"));
+    assert!(secret_res.data.contains("[REDACTED_KEY]"));
+}
+
+#[test]
+fn api_hub_rejects_corrupt_json_instead_of_swallowing() {
+    let temp_vault = setup_test_vault();
+    let temp_cfg = TempDir::new().unwrap();
+    fs::write(temp_cfg.path().join("alfred_plugins.json"), "{broken json").unwrap();
+    fs::write(temp_cfg.path().join("custom_sources.json"), "[broken").unwrap();
+
+    let hub = ApiHub::new(temp_vault.path(), temp_cfg.path());
+    assert!(matches!(
+        hub.list_plugins(),
+        Err(alfred_server::vault::VaultError::Json(_))
+    ));
+    assert!(matches!(
+        hub.list_sources(),
+        Err(alfred_server::vault::VaultError::Json(_))
+    ));
+}

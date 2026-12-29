@@ -4,6 +4,7 @@ import PrivateRoutes from './PrivateRoutes.jsx';
 import ConfirmCard from '../components/ui/ConfirmCard.jsx';
 import SkillsPage from '../pages/skills/SkillsPage.jsx';
 import SettingsPage from '../pages/settings/SettingsPage.jsx';
+import BrainPage from '../pages/brain/BrainPage.jsx';
 import { AlfredProvider } from '../context/AlfredContext.jsx';
 import { TOKEN_STORAGE_KEY } from '../services/alfredApi.js';
 
@@ -400,6 +401,73 @@ describe('Confirmaciones destructivas en dos pasos', () => {
 
     await waitFor(() => {
       expect(saveCalls).toEqual([{ keys: { OPENROUTER_API_KEY: '' } }]);
+    });
+  });
+
+  it('BrainPage usa conversation_id brain aislado al guardar y confirmar nota protegida', async () => {
+    const calls = [];
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const path = String(url);
+      if (path === '/v1/alfred/brain' && (!opts.method || opts.method === 'GET')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: { exists: true, note_count: 1, path: 'vault' }, folders: [] }),
+        });
+      }
+      if (path === '/v1/alfred/brain/note' && opts.method === 'POST') {
+        calls.push({ path, body: JSON.parse(opts.body) });
+        return Promise.resolve({
+          ok: true,
+          status: 202,
+          json: async () => ({
+            status: 'requires_approval',
+            action_id: 'act-brain-1',
+            conversation_id: 'brain',
+            path: '10-Usuario/Perfil.md',
+            reason: 'Ruta protegida',
+          }),
+        });
+      }
+      if (path === '/v1/alfred/confirm/brain' && opts.method === 'POST') {
+        calls.push({ path, body: JSON.parse(opts.body) });
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'approved', message: 'Nota actualizada.' }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ path: '10-Usuario/Perfil.md', content: '# Perfil' }),
+      });
+    });
+
+    render(<BrainPage />);
+
+    fireEvent.change(screen.getByLabelText(/ruta relativa/i), {
+      target: { value: '10-Usuario/Perfil.md' },
+    });
+    fireEvent.change(screen.getByLabelText(/contenido en markdown/i), {
+      target: { value: '# Nuevo perfil' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /guardar nota/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sí' }));
+
+    await waitFor(() => {
+      expect(calls).toHaveLength(2);
+    });
+
+    expect(calls[0].body.conversation_id).toBe('brain');
+    expect(calls[1]).toEqual({
+      path: '/v1/alfred/confirm/brain',
+      body: { approved: true, action_id: 'act-brain-1' },
     });
   });
 });

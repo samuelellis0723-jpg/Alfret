@@ -110,13 +110,13 @@ export default function BrainPage() {
       const { status, data } = await writeBrainNote({
         path: target,
         content,
-        conversationId: 'default',
+        conversationId: 'brain',
       });
 
       if (status === 202 && data?.status === 'requires_approval') {
         setPendingApproval({
           id: data.action_id,
-          conversation_id: data.conversation_id || 'default',
+          conversation_id: data.conversation_id || 'brain',
           path: data.path,
           reason: data.reason,
           description: `Guardar cambios en la ruta protegida ${data.path}.`,
@@ -141,7 +141,7 @@ export default function BrainPage() {
     setError('');
     setNotice('');
     try {
-      const res = await confirmAction(action.conversation_id || 'default', {
+      const res = await confirmAction(action.conversation_id || 'brain', {
         approved,
         actionId: action.id,
       });

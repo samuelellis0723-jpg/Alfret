@@ -123,24 +123,78 @@ impl VaultGuard {
         };
 
         let mut cur = self.vault_root.clone();
-        for part in &parts {
+        let mut deepest_canon = canon_root.clone();
+        let mut deepest_idx = 0usize;
+        for (idx, part) in parts.iter().enumerate() {
             cur.push(part);
-            if cur.exists() || fs::symlink_metadata(&cur).is_ok() {
-                let meta = fs::symlink_metadata(&cur)?;
-                if meta.file_type().is_symlink() {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
                     let resolved = fs::canonicalize(&cur).map_err(|_| {
-                        VaultError::InvalidPath(format!("broken symlink at `{rel_norm}`"))
+                        if meta.file_type().is_symlink() {
+                            VaultError::InvalidPath(format!("broken symlink at `{rel_norm}`"))
+                        } else {
+                            VaultError::InvalidPath(format!("unresolvable path at `{rel_norm}`"))
+                        }
                     })?;
                     if !resolved.starts_with(&canon_root) {
                         return Err(VaultError::InvalidPath(format!(
                             "symlink escapes vault_root: {rel_norm}"
                         )));
                     }
+                    deepest_canon = resolved;
+                    deepest_idx = idx + 1;
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => return Err(VaultError::Io(err)),
             }
         }
 
-        Ok((self.vault_root.join(&rel_norm), rel_norm))
+        let mut canon_target = deepest_canon;
+        for part in &parts[deepest_idx..] {
+            canon_target.push(part);
+        }
+
+        let canon_rel_path = canon_target.strip_prefix(&canon_root).map_err(|_| {
+            VaultError::InvalidPath(format!("path escapes vault_root: {rel_norm}"))
+        })?;
+        let mut canon_parts = Vec::new();
+        for comp in canon_rel_path.components() {
+            match comp {
+                Component::Normal(os) => {
+                    let s = os.to_str().ok_or_else(|| {
+                        VaultError::InvalidPath("non-UTF8 canonical path".to_string())
+                    })?;
+                    if SKIP_DIRS.contains(&s) {
+                        return Err(VaultError::InvalidPath(format!(
+                            "forbidden directory `{s}`"
+                        )));
+                    }
+                    if SafetyGuard::looks_secret(s) {
+                        return Err(VaultError::InvalidPath(format!(
+                            "secret-like path component `{s}`"
+                        )));
+                    }
+                    canon_parts.push(s.to_string());
+                }
+                _ => {
+                    return Err(VaultError::InvalidPath(format!(
+                        "invalid canonical path: {rel_norm}"
+                    )));
+                }
+            }
+        }
+        if canon_parts.is_empty() {
+            return Err(VaultError::InvalidPath("empty canonical path".to_string()));
+        }
+        let canon_file = canon_parts.last().expect("non-empty canon_parts");
+        if !canon_file.to_ascii_lowercase().ends_with(".md") {
+            return Err(VaultError::InvalidPath(format!(
+                "only .md notes are allowed: {rel}"
+            )));
+        }
+        let canon_rel = canon_parts.join("/");
+
+        Ok((canon_target, canon_rel))
     }
 
     /// Returns a reason if writing to `rel_norm` requires explicit user approval.

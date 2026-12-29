@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 
 use regex::{Captures, Regex};
@@ -127,23 +127,44 @@ impl SafetyGuard {
 
     /// Returns `true` if a key name or text snippet appears to represent or contain a secret.
     pub fn looks_secret(name_or_text: &str) -> bool {
-        let lower = name_or_text.to_ascii_lowercase();
-        let suspicious_names = [
+        let tokens = tokenize_identifier(name_or_text);
+        let suspicious_tokens = [
             "secret",
+            "secrets",
             "token",
+            "tokens",
             "password",
+            "passwords",
             "passwd",
-            "api_key",
             "apikey",
-            "private_key",
             "credential",
+            "credentials",
             "auth",
             "pin",
+            "pins",
         ];
-        if suspicious_names.iter().any(|kw| lower.contains(kw)) {
+        if tokens
+            .iter()
+            .any(|tok| suspicious_tokens.contains(&tok.as_str()))
+            || tokens.windows(2).any(|w| {
+                matches!(
+                    (w[0].as_str(), w[1].as_str()),
+                    ("api", "key") | ("private", "key")
+                )
+            })
+        {
             return true;
         }
         Self::redact(name_or_text) != name_or_text
+    }
+
+    /// Returns `true` if `ip` is globally routable (not loopback, private, link-local,
+    /// CGNAT, multicast, broadcast, unspecified, or IPv4-mapped non-public).
+    pub fn is_public_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => !is_blocked_ipv4(v4),
+            IpAddr::V6(v6) => !is_blocked_ipv6(v6),
+        }
     }
 
     /// Validates that `raw` is a public `http` or `https` URL and does not target
@@ -178,14 +199,14 @@ impl SafetyGuard {
                 }
             }
             Host::Ipv4(ip) => {
-                if is_blocked_ipv4(ip) {
+                if !Self::is_public_ip(IpAddr::V4(ip)) {
                     return Err(SafetyError::BlockedUrl(format!(
                         "blocked private/special IPv4 `{ip}`"
                     )));
                 }
             }
             Host::Ipv6(ip) => {
-                if is_blocked_ipv6(ip) {
+                if !Self::is_public_ip(IpAddr::V6(ip)) {
                     return Err(SafetyError::BlockedUrl(format!(
                         "blocked private/special IPv6 `{ip}`"
                     )));
@@ -213,7 +234,44 @@ fn luhn_valid(digits: &str) -> bool {
         sum += d;
         double = !double;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
+}
+
+fn tokenize_identifier(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+
+        if !current.is_empty() {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            let boundary = ((prev.is_lowercase() || prev.is_ascii_digit()) && ch.is_uppercase())
+                || (prev.is_uppercase()
+                    && ch.is_uppercase()
+                    && next.is_some_and(|n| n.is_lowercase()));
+            if boundary {
+                tokens.push(std::mem::take(&mut current));
+            }
+        }
+
+        for lc in ch.to_lowercase() {
+            current.push(lc);
+        }
+    }
+
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    tokens
 }
 
 fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {

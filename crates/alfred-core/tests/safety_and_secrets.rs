@@ -77,6 +77,76 @@ fn redacts_extra_known_secrets_and_detects_secret_names() {
 }
 
 #[test]
+fn looks_secret_avoids_false_positives_on_normal_words() {
+    for benign in [
+        "Opiniones.md",
+        "Carpintero.md",
+        "Pinos.md",
+        "Author.md",
+        "display_name",
+        "notas_generales.md",
+    ] {
+        assert!(
+            !SafetyGuard::looks_secret(benign),
+            "expected `{benign}` NOT to be flagged as secret"
+        );
+    }
+
+    for secret_name in [
+        "api_key.txt",
+        "api-key.json",
+        "apiKey.md",
+        "pin.txt",
+        "pin_codes.md",
+        "auth_token.md",
+        "auth-token.json",
+        "privateKey.pem",
+        "OPENROUTER_API_KEY",
+    ] {
+        assert!(
+            SafetyGuard::looks_secret(secret_name),
+            "expected `{secret_name}` to be flagged as secret"
+        );
+    }
+}
+
+#[test]
+fn is_public_ip_classifies_ipv4_ipv6_and_mapped_addresses() {
+    use std::net::IpAddr;
+
+    for blocked in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "::1",
+        "::",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+    ] {
+        let ip: IpAddr = blocked.parse().unwrap();
+        assert!(
+            !SafetyGuard::is_public_ip(ip),
+            "expected `{blocked}` to be non-public"
+        );
+    }
+
+    for public in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111"] {
+        let ip: IpAddr = public.parse().unwrap();
+        assert!(
+            SafetyGuard::is_public_ip(ip),
+            "expected `{public}` to be public"
+        );
+    }
+}
+
+#[test]
 fn blocks_ssrf_private_and_special_urls() {
     let blocked = [
         "ftp://example.com/file",

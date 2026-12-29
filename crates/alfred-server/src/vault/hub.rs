@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alfred_core::{SafetyGuard, ToolDef};
+use alfred_core::{SafetyError, SafetyGuard, ToolDef};
 use chrono::Local;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -643,11 +645,12 @@ impl ApiHub {
         let start = Instant::now();
         if src.kind == SourceKind::LocalDir {
             let out = query_local_dir(Path::new(&src.url), query);
+            let redacted = SafetyGuard::redact(&out);
             let ms = (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
             return Ok(SourceQueryResult {
                 ok: true,
                 status_code: 200,
-                data: truncate_chars(&out, MAX_OUTPUT_CHARS),
+                data: truncate_chars(&redacted, MAX_OUTPUT_CHARS),
                 ms,
                 source_name: src.name.clone(),
             });
@@ -655,14 +658,36 @@ impl ApiHub {
 
         SafetyGuard::validate_public_url(&src.url)?;
         let q = query.trim();
-        let client = build_safe_http_client()?;
+
+        let mut target_url = if src.url.contains("{query}") {
+            let encoded = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
+            let replaced = src.url.replace("{query}", &encoded);
+            SafetyGuard::validate_public_url(&replaced)?
+        } else {
+            SafetyGuard::validate_public_url(&src.url)?
+        };
+        if !src.url.contains("{query}")
+            && src.method != "POST"
+            && !q.is_empty()
+            && !src.url.contains("q=")
+        {
+            target_url.query_pairs_mut().append_pair("q", q);
+        }
+
+        let (resolved_domain, resolved_addrs) = resolve_public_addrs(&target_url).await?;
+        let has_custom_auth = !src.auth_header.is_empty() && !src.auth_value.is_empty();
+        let pinned_origin = has_custom_auth.then(|| origin_key(&target_url));
+        let resolved_pin = resolved_domain
+            .as_deref()
+            .map(|domain| (domain, resolved_addrs.as_slice()));
+        let client = build_safe_http_client_with_options(pinned_origin, resolved_pin)?;
 
         let mut headers = HeaderMap::new();
         headers.insert(
             reqwest::header::ACCEPT,
             HeaderValue::from_static("application/json, text/plain;q=0.9"),
         );
-        if !src.auth_header.is_empty() && !src.auth_value.is_empty() {
+        if has_custom_auth {
             if let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(src.auth_header.as_bytes()),
                 HeaderValue::from_str(&src.auth_value),
@@ -671,29 +696,19 @@ impl ApiHub {
             }
         }
 
-        let req = if src.url.contains("{query}") {
-            let encoded = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
-            let target_url = src.url.replace("{query}", &encoded);
-            SafetyGuard::validate_public_url(&target_url)?;
-            if src.method == "POST" {
+        let req = if src.method == "POST" {
+            if src.url.contains("{query}") {
                 client.post(target_url).headers(headers)
             } else {
-                client.get(target_url).headers(headers)
+                let body = if q.is_empty() {
+                    json!({})
+                } else {
+                    json!({ "query": q })
+                };
+                client.post(target_url).headers(headers).json(&body)
             }
-        } else if src.method == "POST" {
-            let body = if q.is_empty() {
-                json!({})
-            } else {
-                json!({ "query": q })
-            };
-            client.post(&src.url).headers(headers).json(&body)
         } else {
-            let mut parsed = url::Url::parse(&src.url)
-                .map_err(|e| VaultError::Validation(format!("invalid URL: {e}")))?;
-            if !q.is_empty() && !src.url.contains("q=") {
-                parsed.query_pairs_mut().append_pair("q", q);
-            }
-            client.get(parsed).headers(headers)
+            client.get(target_url).headers(headers)
         };
 
         let resp = req.send().await?;
@@ -837,7 +852,11 @@ fn query_local_dir(root: &Path, query: &str) -> String {
         return format!("Local directory not found: {}", root.display());
     }
     let mut files = Vec::new();
-    collect_text_files(root, &mut files, 400);
+    let mut visited_dirs = HashSet::new();
+    if let Ok(canon_root) = fs::canonicalize(root) {
+        visited_dirs.insert(canon_root);
+    }
+    collect_text_files(root, &mut visited_dirs, &mut files, 400);
 
     if query.trim().is_empty() {
         files.sort();
@@ -902,7 +921,12 @@ fn query_local_dir(root: &Path, query: &str) -> String {
     chunks.join("\n\n")
 }
 
-fn collect_text_files(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
+fn collect_text_files(
+    dir: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+    limit: usize,
+) {
     if out.len() >= limit {
         return;
     }
@@ -921,9 +945,20 @@ fn collect_text_files(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
         if SKIP_DIRS.contains(&name) || SafetyGuard::looks_secret(name) {
             continue;
         }
-        if p.is_dir() {
-            collect_text_files(&p, out, limit);
-        } else if p.is_file()
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let Ok(canon_dir) = fs::canonicalize(&p) else {
+                continue;
+            };
+            if visited_dirs.insert(canon_dir) {
+                collect_text_files(&p, visited_dirs, out, limit);
+            }
+        } else if meta.is_file()
             && p.extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| TEXT_EXTS.contains(&e.to_ascii_lowercase().as_str()))
@@ -941,7 +976,7 @@ fn load_json_list<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T>, V
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    Ok(serde_json::from_str(&raw).unwrap_or_default())
+    serde_json::from_str(&raw).map_err(VaultError::Json)
 }
 
 fn save_json_atomic_0600<T: Serialize>(path: &Path, items: &[T]) -> Result<(), VaultError> {
@@ -1091,20 +1126,127 @@ fn percent_decode(s: &str) -> String {
         .unwrap_or_else(|| s.to_string())
 }
 
+type OriginKey = (String, String, Option<u16>);
+
+fn origin_key(url: &url::Url) -> OriginKey {
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().unwrap_or_default().to_ascii_lowercase(),
+        url.port_or_known_default(),
+    )
+}
+
+async fn resolve_public_addrs(
+    url: &url::Url,
+) -> Result<(Option<String>, Vec<SocketAddr>), VaultError> {
+    let host = url
+        .host()
+        .ok_or_else(|| SafetyError::InvalidUrl("missing host".to_string()))?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    match host {
+        url::Host::Ipv4(ip) => {
+            let ip_addr = IpAddr::V4(ip);
+            if !SafetyGuard::is_public_ip(ip_addr) {
+                return Err(VaultError::Safety(SafetyError::BlockedUrl(format!(
+                    "blocked private/special IPv4 `{ip}`"
+                ))));
+            }
+            Ok((None, vec![SocketAddr::new(ip_addr, port)]))
+        }
+        url::Host::Ipv6(ip) => {
+            let ip_addr = IpAddr::V6(ip);
+            if !SafetyGuard::is_public_ip(ip_addr) {
+                return Err(VaultError::Safety(SafetyError::BlockedUrl(format!(
+                    "blocked private/special IPv6 `{ip}`"
+                ))));
+            }
+            Ok((None, vec![SocketAddr::new(ip_addr, port)]))
+        }
+        url::Host::Domain(domain) => {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|e| {
+                    VaultError::Validation(format!("DNS lookup failed for `{domain}`: {e}"))
+                })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(VaultError::Validation(format!(
+                    "DNS lookup returned no addresses for `{domain}`"
+                )));
+            }
+            for addr in &addrs {
+                if !SafetyGuard::is_public_ip(addr.ip()) {
+                    return Err(VaultError::Safety(SafetyError::BlockedUrl(format!(
+                        "domain `{domain}` resolved to non-public IP `{}`",
+                        addr.ip()
+                    ))));
+                }
+            }
+            Ok((Some(domain.to_string()), addrs))
+        }
+    }
+}
+
+struct PublicDnsResolver;
+
+impl reqwest::dns::Resolve for PublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS lookup returned no addresses for `{host}`"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if !SafetyGuard::is_public_ip(addr.ip()) {
+                    return Err(Box::new(SafetyError::BlockedUrl(format!(
+                        "domain `{host}` resolved to non-public IP `{}`",
+                        addr.ip()
+                    ))) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+#[cfg(test)]
 fn build_safe_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
+    build_safe_http_client_with_options(None, None)
+}
+
+fn build_safe_http_client_with_options(
+    pinned_origin: Option<OriginKey>,
+    resolved: Option<(&str, &[SocketAddr])>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
+        }
+        if let Some(ref expected) = pinned_origin {
+            if origin_key(attempt.url()) != *expected {
+                return attempt.error("cross-origin redirect blocked when custom auth header is set");
+            }
         }
         match SafetyGuard::validate_public_url(attempt.url().as_str()) {
             Ok(_) => attempt.follow(),
             Err(err) => attempt.error(err),
         }
     });
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .redirect(policy)
-        .build()
+        .dns_resolver(Arc::new(PublicDnsResolver))
+        .redirect(policy);
+    if let Some((domain, addrs)) = resolved {
+        builder = builder.resolve_to_addrs(domain, addrs);
+    }
+    builder.build()
 }
 
 #[cfg(test)]
@@ -1166,5 +1308,70 @@ mod tests {
             res.is_err(),
             "expected SSRF redirect to metadata IP to be blocked, got: {res:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_with_auth_header_is_blocked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let leaked = Arc::new(AtomicBool::new(false));
+        let leaked_clone = Arc::clone(&leaked);
+
+        let other_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = other_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = other_listener.accept().await {
+                leaked_clone.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = origin_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{other_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let origin_url = url::Url::parse(&format!("http://{origin_addr}/start")).unwrap();
+        let client = build_safe_http_client_with_options(Some(origin_key(&origin_url)), None)
+            .unwrap();
+        let res = client
+            .get(origin_url)
+            .header("X-Custom-Auth", "secret-token")
+            .send()
+            .await;
+        let err = res.expect_err("expected cross-origin redirect with auth header to fail");
+        let debug_err = format!("{err:?}").to_ascii_lowercase();
+        assert!(
+            debug_err.contains("cross-origin"),
+            "expected cross-origin error, got: {err:?}"
+        );
+        assert!(
+            !leaked.load(Ordering::SeqCst),
+            "custom auth header must not be redirected to another origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_public_addrs_handles_ip_literals_without_dns() {
+        let public_url = url::Url::parse("https://8.8.8.8/resolve").unwrap();
+        let (domain, addrs) = resolve_public_addrs(&public_url).await.unwrap();
+        assert!(domain.is_none());
+        assert_eq!(addrs.len(), 1);
+        assert_eq!(addrs[0].ip(), "8.8.8.8".parse::<std::net::IpAddr>().unwrap());
+
+        let private_url = url::Url::parse("http://127.0.0.1:8080/secret").unwrap();
+        assert!(resolve_public_addrs(&private_url).await.is_err());
     }
 }

@@ -488,7 +488,7 @@ async fn app_state_loads_credentials_from_env_file_when_configured() {
         "127.0.0.1:0".to_string(),
         tmp.path().join("static"),
     );
-    cfg.env_file = Some(env_file);
+    cfg.env_path = env_file;
     fs::create_dir_all(&cfg.vault_root).expect("vault dir");
 
     let state = Arc::new(AppState::new(cfg).expect("AppState with env_file"));

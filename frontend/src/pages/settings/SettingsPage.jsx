@@ -92,7 +92,7 @@ export default function SettingsPage() {
       const updated = await saveKeys(payload);
       setSummary(updated);
       setDrafts({});
-      setNotice('Llaves guardadas en ~/.config/alfred/keys.env (modo 0600).');
+      setNotice('Llaves guardadas en backend/.env (modo 0600).');
       refreshStatus();
     } catch (err) {
       setError(err?.message || 'No se pudieron guardar las llaves.');
@@ -233,7 +233,7 @@ export default function SettingsPage() {
         <div>
           <h1 className="page-title">Ajustes</h1>
           <p className="page-subtitle">
-            Las credenciales se guardan únicamente en <code className="mono">~/.config/alfred/keys.env</code> con permisos <code className="mono">0600</code>.
+            Las credenciales se guardan únicamente en <code className="mono">backend/.env</code> con permisos <code className="mono">0600</code>.
           </p>
         </div>
       </header>

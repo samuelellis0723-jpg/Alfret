@@ -239,32 +239,5 @@ fn secret_store_crud_permissions_and_masking() {
     assert!(empty.all_secret_values().is_empty());
 
     let default_path = SecretStore::default_linux_path();
-    assert!(default_path.ends_with(".config/alfred/keys.env"));
-}
-
-#[test]
-fn secret_store_merges_non_empty_env_file_without_changing_backing_path() {
-    let dir = TempDir::new().unwrap();
-    let keys_path = dir.path().join("keys.env");
-    let env_path = dir.path().join(".env");
-
-    let mut store = SecretStore::load(&keys_path).unwrap();
-    store.save_key("GROQ_API_KEY", "gsk_from_keys_env").unwrap();
-
-    std::fs::write(
-        &env_path,
-        "# Comentario\nOPENROUTER_API_KEY=sk-or-v1-fromdotenv123456789\nOPENROUTER_MODEL=deepseek/deepseek-v4.1-flash-1214\nGROQ_API_KEY=\n",
-    )
-    .unwrap();
-
-    store.merge_env_file(&env_path).unwrap();
-    assert_eq!(
-        store.get("OPENROUTER_API_KEY"),
-        Some("sk-or-v1-fromdotenv123456789")
-    );
-    assert_eq!(
-        store.get("OPENROUTER_MODEL"),
-        Some("deepseek/deepseek-v4.1-flash-1214")
-    );
-    assert_eq!(store.get("GROQ_API_KEY"), Some("gsk_from_keys_env"));
+    assert!(default_path.ends_with("backend/.env"));
 }

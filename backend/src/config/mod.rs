@@ -14,19 +14,15 @@ pub struct ServerConfig {
     pub static_dir: PathBuf,
     pub models_dir: PathBuf,
     pub tts_cache_dir: PathBuf,
-    pub keys_path: PathBuf,
+    pub env_path: PathBuf,
     pub db_path: PathBuf,
-    pub env_file: Option<PathBuf>,
 }
 
 impl ServerConfig {
     /// Builds configuration from environment variables with fallback to `backend/.env` and Linux defaults.
     pub fn from_env() -> Self {
-        let env_file = discover_env_file();
-        let file_vars = env_file
-            .as_deref()
-            .map(read_env_map)
-            .unwrap_or_default();
+        let env_path = discover_env_file();
+        let file_vars = read_env_map(&env_path);
 
         let pick = |key: &str| -> Option<String> {
             env::var(key)
@@ -50,11 +46,11 @@ impl ServerConfig {
             .unwrap_or_else(|| PathBuf::from("backend/static"));
 
         let mut cfg = Self::with_roots(vault_root, config_dir, bind_addr, static_dir);
-        cfg.env_file = env_file;
+        cfg.env_path = env_path;
         cfg
     }
 
-    /// Builds configuration from explicit root directories and bind address.
+    /// Builds configuration from explicit root directories and bind address (isolated `.env` in `config_dir`).
     pub fn with_roots(
         vault_root: PathBuf,
         config_dir: PathBuf,
@@ -63,7 +59,7 @@ impl ServerConfig {
     ) -> Self {
         let models_dir = config_dir.join("models");
         let tts_cache_dir = config_dir.join("tts_cache");
-        let keys_path = config_dir.join("keys.env");
+        let env_path = config_dir.join(".env");
         let db_path = config_dir.join("alfred.db");
         Self {
             vault_root,
@@ -72,38 +68,40 @@ impl ServerConfig {
             static_dir,
             models_dir,
             tts_cache_dir,
-            keys_path,
+            env_path,
             db_path,
-            env_file: None,
         }
     }
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self::with_roots(
+        let mut cfg = Self::with_roots(
             PathBuf::from("/home/panterita/cerebro-Alfred"),
             default_config_dir(),
             "127.0.0.1:8787".to_string(),
             PathBuf::from("backend/static"),
-        )
+        );
+        cfg.env_path = PathBuf::from("backend/.env");
+        cfg
     }
 }
 
-fn discover_env_file() -> Option<PathBuf> {
+fn discover_env_file() -> PathBuf {
     if let Some(explicit) = env::var_os("ALFRED_ENV_FILE") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
         }
     }
-    for candidate in ["backend/.env", ".env"] {
-        let p = PathBuf::from(candidate);
-        if p.is_file() {
-            return Some(p);
-        }
+    let backend_env = PathBuf::from("backend/.env");
+    if backend_env.is_file() {
+        return backend_env;
     }
-    None
+    let local_env = PathBuf::from(".env");
+    if local_env.is_file() {
+        return local_env;
+    }
+    backend_env
 }
 
 fn read_env_map(path: &Path) -> BTreeMap<String, String> {

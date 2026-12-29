@@ -20,7 +20,7 @@ Este repositorio implementa **Alfred** en `/home/panterita/Alfred/alfred` (Fase 
 
 ## Reglas operativas obligatorias
 - **Permisos mixtos de `cerebro-Alfred`**: escritura libre en `40-Sesiones/`, `Pendientes.md`, `50-Agenda/Recordatorios.md`, `Registro.md`, `00-Capturas/` y notas nuevas; aprobación previa obligatoria para `10-Usuario/`, `Decisiones.md` existentes y borrados.
-- **Cero secretos en el repo o bóveda**: credenciales únicamente en `~/.config/alfred/keys.env` (permisos `0600`).
+- **Cero secretos en el repo o bóveda**: credenciales únicamente en `backend/.env` (permisos `0600`, ignorado por `.gitignore`).
 - **Cumplimiento Apache 2.0**: conservar intactos `LICENSE` y `NOTICE` originales en la raíz del repositorio.
 - **Stack estricto**: backend 100% Rust (`alfred-core`, `alfred-server`, `alfred-edge`) y frontend 100% React 19 + Vite 8 (Rolldown/Oxc) + JavaScript puro (`.jsx`) + CSS puro, sin Python, TypeScript, Tailwind, OmniRoute, Telegram, PostHog ni Tauri.
 - **Respaldo legacy**: `/home/panterita/Alfred/OpenUltron-main 27-12-26` es estrictamente de solo lectura.

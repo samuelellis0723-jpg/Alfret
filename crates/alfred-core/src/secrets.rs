@@ -35,13 +35,9 @@ impl SecretStore {
         }
     }
 
-    /// Returns the default Linux path (`~/.config/alfred/keys.env`).
+    /// Returns the default backend environment file path (`backend/.env`).
     pub fn default_linux_path() -> PathBuf {
-        if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join(".config/alfred/keys.env")
-        } else {
-            PathBuf::from(".config/alfred/keys.env")
-        }
+        PathBuf::from("backend/.env")
     }
 
     /// Loads secrets from `path`. If the file does not exist yet, returns an empty store
@@ -55,7 +51,8 @@ impl SecretStore {
                 if trimmed.is_empty() || trimmed.starts_with('#') {
                     continue;
                 }
-                if let Some((k, v)) = trimmed.split_once('=') {
+                let cleaned = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+                if let Some((k, v)) = cleaned.split_once('=') {
                     let key = k.trim();
                     if key.is_empty() {
                         continue;
@@ -69,32 +66,6 @@ impl SecretStore {
             path: Some(path.to_path_buf()),
             entries,
         })
-    }
-
-    /// Merges non-empty `KEY=VALUE` pairs from an external `.env` file into memory
-    /// without changing the backing `keys.env` path or overwriting existing keys with empty values.
-    pub fn merge_env_file(&mut self, path: &Path) -> Result<(), SecretError> {
-        if !path.is_file() {
-            return Ok(());
-        }
-        let raw = fs::read_to_string(path)?;
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let cleaned = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
-            let Some((k, v)) = cleaned.split_once('=') else {
-                continue;
-            };
-            let key = k.trim();
-            let val = unquote(v.trim());
-            if key.is_empty() || val.trim().is_empty() {
-                continue;
-            }
-            self.entries.insert(key.to_string(), val.to_string());
-        }
-        Ok(())
     }
 
     /// Retrieves the secret value for `key`, if present.
@@ -200,7 +171,7 @@ fn persist_atomic(path: &Path, entries: &BTreeMap<String, String>) -> Result<(),
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("keys.env");
+        .unwrap_or(".env");
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
 
     let mut content = String::new();

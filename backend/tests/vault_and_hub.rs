@@ -76,7 +76,7 @@ fn server_config_defaults_and_derived_paths() {
     assert_eq!(cfg.bind_addr, "127.0.0.1:8787");
     assert!(cfg.models_dir.ends_with("models"));
     assert!(cfg.tts_cache_dir.ends_with("tts_cache"));
-    assert!(cfg.keys_path.ends_with("keys.env"));
+    assert!(cfg.env_path.ends_with("backend/.env"));
     assert!(cfg.db_path.ends_with("alfred.db"));
 }
 

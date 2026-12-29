@@ -98,7 +98,7 @@ export default function PrivateRoutes({ children }) {
     } catch (err) {
       setError(
         err?.status === 403
-          ? 'Token inválido. Revisa ALFRED_ACCESS_TOKEN en ~/.config/alfred/keys.env.'
+          ? 'Token inválido. Revisa ALFRED_ACCESS_TOKEN en backend/.env.'
           : err?.message || 'No se pudo verificar el token con el servidor.'
       );
     } finally {
@@ -173,7 +173,7 @@ export default function PrivateRoutes({ children }) {
         <p className="section-desc">
           Estás accediendo desde un origen remoto. Ingresa el token{' '}
           <code className="mono">X-Alfred-Token</code> guardado en{' '}
-          <code className="mono">~/.config/alfred/keys.env</code>.
+          <code className="mono">backend/.env</code>.
         </p>
 
         {error && (

@@ -255,4 +255,172 @@ describe('ChatPage Bottom Sheet móvil (<= 768px)', () => {
     });
     expect(screen.getByText('Confirmación crítica')).toBeInTheDocument();
   });
+
+  it('mantiene visibles errores, tts.error y toolStatus fuera de .chat-scroll en modo minimizado', async () => {
+    let streamController;
+    const encoder = new TextEncoder();
+    const baseFetch = createBaseFetch();
+    globalThis.fetch = vi.fn((url, opts) => {
+      const path = String(url);
+      if (path.includes('/chat/stream')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          body: new ReadableStream({
+            start(controller) {
+              streamController = controller;
+            },
+          }),
+        });
+      }
+      if (path.includes('/voice/speak')) {
+        return Promise.resolve({
+          ok: false,
+          status: 500,
+          text: async () => 'Error TTS local',
+        });
+      }
+      return baseFetch(url, opts);
+    });
+
+    const { container } = await renderChat();
+    const card = container.querySelector('.chat-card');
+    const scrollArea = container.querySelector('.chat-scroll');
+    const minimizeBtn = screen.getByRole('button', { name: /Minimizar chat/i });
+
+    // Genera un error de TTS real antes de minimizar
+    fireEvent.click(screen.getByRole('button', { name: 'Leer en voz alta' }));
+    await waitFor(() => {
+      expect(screen.getByText('Usando síntesis local del navegador.')).toBeInTheDocument();
+    });
+
+    const input = screen.getByPlaceholderText('Preguntarle a Alfred');
+    fireEvent.change(input, { target: { value: 'Busca en mi bóveda' } });
+    fireEvent.submit(input.closest('form'));
+
+    await waitFor(() => {
+      expect(streamController).toBeTruthy();
+    });
+
+    fireEvent.click(minimizeBtn);
+    expect(card).toHaveAttribute('data-sheet-mode', 'minimized');
+    expect(scrollArea).toHaveAttribute('hidden');
+
+    const ttsBanner = screen.getByText('Usando síntesis local del navegador.');
+    expect(ttsBanner.closest('.chat-scroll')).toBeNull();
+
+    streamController.enqueue(
+      encoder.encode('event: tool\ndata: {"name":"boveda","status":"running"}\n\n')
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Consultando boveda…')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Consultando boveda…').closest('.chat-scroll')).toBeNull();
+
+    streamController.enqueue(
+      encoder.encode('event: error\ndata: {"message":"Fallo al consultar el modelo"}\n\n')
+    );
+    streamController.close();
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Fallo al consultar el modelo');
+    });
+    expect(screen.getByRole('alert').closest('.chat-scroll')).toBeNull();
+  });
+
+  it('llama a scrollIntoView después de restaurar desde minimized cuando llega confirm asíncrono', async () => {
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    const snapshots = [];
+    const scrollSpy = vi.fn(() => {
+      const cardEl = document.querySelector('.chat-card');
+      const scrollEl = document.querySelector('.chat-scroll');
+      snapshots.push({
+        sheetMode: cardEl?.getAttribute('data-sheet-mode'),
+        hidden: scrollEl?.hasAttribute('hidden'),
+      });
+    });
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: scrollSpy,
+    });
+
+    try {
+      let streamController;
+      const encoder = new TextEncoder();
+      const baseFetch = createBaseFetch();
+      globalThis.fetch = vi.fn((url, opts) => {
+        if (String(url).includes('/chat/stream')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            body: new ReadableStream({
+              start(controller) {
+                streamController = controller;
+              },
+            }),
+          });
+        }
+        return baseFetch(url, opts);
+      });
+
+      const { container } = await renderChat();
+      const card = container.querySelector('.chat-card');
+      const minimizeBtn = screen.getByRole('button', { name: /Minimizar chat/i });
+
+      const input = screen.getByPlaceholderText('Preguntarle a Alfred');
+      fireEvent.change(input, { target: { value: 'Acción sensible' } });
+      fireEvent.submit(input.closest('form'));
+
+      await waitFor(() => {
+        expect(streamController).toBeTruthy();
+      });
+
+      fireEvent.click(minimizeBtn);
+      expect(card).toHaveAttribute('data-sheet-mode', 'minimized');
+      scrollSpy.mockClear();
+      snapshots.length = 0;
+
+      streamController.enqueue(
+        encoder.encode(
+          'event: confirm\ndata: {"id":"act-scroll","kind":"write_vault_note","description":"Confirmar scroll","path":"10-Usuario/Metas.md","reason":"Protegida"}\n\n'
+        )
+      );
+      streamController.close();
+
+      await waitFor(() => {
+        expect(card).toHaveAttribute('data-sheet-mode', 'default');
+        expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+        expect(scrollSpy).toHaveBeenCalled();
+      });
+
+      expect(snapshots.length).toBeGreaterThan(0);
+      expect(snapshots.every((s) => s.sheetMode === 'default' && s.hidden === false)).toBe(true);
+    } finally {
+      Object.defineProperty(Element.prototype, 'scrollIntoView', {
+        configurable: true,
+        writable: true,
+        value: originalScrollIntoView,
+      });
+    }
+  });
+
+  it('actualiza el aria-label de la manija superior según el modo (default / expanded / minimized)', async () => {
+    const { container } = await renderChat();
+    const card = container.querySelector('.chat-card');
+    const handle = screen.getByRole('button', { name: 'Expandir panel de chat' });
+
+    fireEvent.click(handle);
+    expect(card).toHaveAttribute('data-sheet-mode', 'expanded');
+    expect(handle).toHaveAttribute('aria-label', 'Restaurar panel de chat');
+
+    fireEvent.click(handle);
+    expect(card).toHaveAttribute('data-sheet-mode', 'default');
+    expect(handle).toHaveAttribute('aria-label', 'Expandir panel de chat');
+
+    fireEvent.click(screen.getByRole('button', { name: /Minimizar chat/i }));
+    expect(card).toHaveAttribute('data-sheet-mode', 'minimized');
+    expect(handle).toHaveAttribute('aria-label', 'Restaurar panel de chat');
+  });
 });

@@ -104,6 +104,7 @@ export default function ChatPage() {
   const tts = useTtsPlayer();
   const wakeLock = useWakeLock();
   const isMobileLayout = useIsMobileLayout();
+  const isSheetMinimized = isMobileLayout && sheetMode === 'minimized';
 
   useEffect(() => {
     autoSpeakRef.current = autoSpeak;
@@ -175,17 +176,18 @@ export default function ChatPage() {
 
   useEffect(() => {
     if (pendingConfirm) {
+      nearBottomRef.current = true;
       setSheetMode((mode) => (mode === 'minimized' ? 'default' : mode));
     }
   }, [pendingConfirm]);
 
   useEffect(() => {
-    if (!nearBottomRef.current) return;
+    if (isSheetMinimized || !nearBottomRef.current) return;
     bottomRef.current?.scrollIntoView?.({
       behavior: prefersReducedMotion() ? 'auto' : 'smooth',
       block: 'end',
     });
-  }, [messages, pendingConfirm, toolStatus]);
+  }, [messages, pendingConfirm, toolStatus, isSheetMinimized]);
 
   const sendMessage = useCallback(
     async (rawText) => {
@@ -378,8 +380,6 @@ export default function ChatPage() {
     vadStatus: vad.status,
   });
 
-  const isSheetMinimized = isMobileLayout && sheetMode === 'minimized';
-
   const handleToggleMinimize = () => {
     setSheetMode((mode) => (mode === 'minimized' ? 'default' : 'minimized'));
   };
@@ -441,7 +441,7 @@ export default function ChatPage() {
           <button
             type="button"
             className="chat-sheet-handle"
-            aria-label={sheetMode === 'minimized' ? 'Restaurar panel de chat' : 'Alternar altura del panel de chat'}
+            aria-label={sheetMode === 'default' ? 'Expandir panel de chat' : 'Restaurar panel de chat'}
             onClick={handleCycleSheet}
           >
             <span className="chat-sheet-grabber" aria-hidden="true" />
@@ -508,25 +508,6 @@ export default function ChatPage() {
                 </div>
               )}
 
-              {(error || vad.error) && (
-                <div className="banner banner-err" role="alert">
-                  <span>{error || vad.error}</span>
-                </div>
-              )}
-
-              {tts.error && (
-                <div className="banner banner-brass" role="status">
-                  <span>{tts.error}</span>
-                  <button
-                    type="button"
-                    className="btn btn-compact btn-ghost banner-dismiss"
-                    onClick={tts.clearError}
-                  >
-                    Cerrar
-                  </button>
-                </div>
-              )}
-
               {loadingHistory ? (
                 <p className="section-desc" aria-live="polite">
                   Cargando conversación…
@@ -584,12 +565,6 @@ export default function ChatPage() {
                 );
               })}
 
-              {toolStatus && (
-                <p className="tool-trace" aria-live="polite">
-                  {toolStatus}
-                </p>
-              )}
-
               {pendingConfirm && (
                 <ConfirmCard
                   action={pendingConfirm}
@@ -603,6 +578,35 @@ export default function ChatPage() {
               <div ref={bottomRef} />
             </div>
           </div>
+
+          {(error || vad.error || tts.error || toolStatus) && (
+            <div className="chat-live-banners">
+              {(error || vad.error) && (
+                <div className="banner banner-err" role="alert">
+                  <span>{error || vad.error}</span>
+                </div>
+              )}
+
+              {tts.error && (
+                <div className="banner banner-brass" role="status">
+                  <span>{tts.error}</span>
+                  <button
+                    type="button"
+                    className="btn btn-compact btn-ghost banner-dismiss"
+                    onClick={tts.clearError}
+                  >
+                    Cerrar
+                  </button>
+                </div>
+              )}
+
+              {toolStatus && (
+                <p className="tool-trace" aria-live="polite">
+                  {toolStatus}
+                </p>
+              )}
+            </div>
+          )}
 
           <div className="chat-composer-wrap" ref={composerWrapRef}>
             {openMenu === 'plus' && (

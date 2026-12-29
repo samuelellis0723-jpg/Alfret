@@ -667,6 +667,19 @@ pre,
   display: none;
 }
 
+.chat-live-banners {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4) 0;
+  flex-shrink: 0;
+}
+
+.chat-live-banners .banner > span {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
 .chat-inner {
   width: 100%;
   display: flex;
@@ -1336,12 +1349,16 @@ pre,
     align-items: center;
     justify-content: center;
     width: 100%;
-    min-height: 24px;
-    padding: 8px 0 4px;
+    min-height: var(--touch-min);
+    padding: 0;
     border: none;
     background: transparent;
     border-radius: 18px 18px 0 0;
     flex-shrink: 0;
+  }
+
+  .chat-sheet-handle:focus-visible {
+    outline-offset: -2px;
   }
 
   .chat-sheet-grabber {
@@ -1359,8 +1376,8 @@ pre,
 
   .chat-card-header {
     border-radius: 0;
-    padding: 0 8px 4px 14px;
-    min-height: 46px;
+    padding: 0 8px 2px 14px;
+    min-height: var(--touch-min);
   }
 
   .chat-card-voice-state {
@@ -1407,8 +1424,12 @@ pre,
     padding: var(--space-3);
   }
 
+  .chat-live-banners {
+    padding: var(--space-2) var(--space-3) 0;
+  }
+
   .chat-composer-wrap {
-    padding: 6px var(--space-3) 8px;
+    padding: 4px var(--space-3) 6px;
   }
 
   .composer-pill {

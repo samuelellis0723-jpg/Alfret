@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import studyBgUrl from '../../assets/images/alfred-study-bg.webp';
 import ConfirmCard from '../../components/ui/ConfirmCard.jsx';
 import {
   ChevronDownIcon,
@@ -19,6 +20,33 @@ import {
 } from '../../services/alfred-service.js';
 
 const CONVERSATION_ID = 'default';
+const AlfredStage3D = lazy(() => import('../../components/ui/AlfredStage3D.jsx'));
+
+function useIsMobileLayout() {
+  const [isMobile, setIsMobile] = useState(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia('(max-width: 768px)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mq = window.matchMedia('(max-width: 768px)');
+    const onChange = (event) => setIsMobile(event.matches);
+    setIsMobile(mq.matches);
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, []);
+
+  return isMobile;
+}
 
 function prefersReducedMotion() {
   return (
@@ -52,6 +80,7 @@ export default function ChatPage() {
 
   const tts = useTtsPlayer();
   const wakeLock = useWakeLock();
+  const isMobileLayout = useIsMobileLayout();
 
   useEffect(() => {
     autoSpeakRef.current = autoSpeak;
@@ -311,6 +340,18 @@ export default function ChatPage() {
 
   const voiceOptionsActive = vad.isHandsFree || autoSpeak;
 
+  const stageState = pendingConfirm
+    ? 'confirm'
+    : tts.isSpeaking
+      ? 'speaking'
+      : streaming || Boolean(toolStatus)
+        ? 'thinking'
+        : vad.status === 'listening' ||
+            vad.status === 'speaking' ||
+            vad.status === 'transcribing'
+          ? 'listening'
+          : 'idle';
+
   return (
     <section className="chat-page" aria-label="Conversación con Alfred">
       <header className="chat-header">
@@ -342,7 +383,17 @@ export default function ChatPage() {
         </div>
       </header>
 
-      <div className="chat-stage">
+      <div
+        className="chat-stage"
+        style={{ '--study-bg-image': `url(${studyBgUrl})` }}
+      >
+        <Suspense fallback={null}>
+          <AlfredStage3D
+            state={stageState}
+            getSpeechLevel={tts.getSpeechLevel}
+            layout={isMobileLayout ? 'mobile' : 'desktop'}
+          />
+        </Suspense>
         <div className="chat-card">
           <div className="chat-card-header">
             <div className="chat-card-brand">

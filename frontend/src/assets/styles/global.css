@@ -565,18 +565,58 @@ pre,
   display: flex;
   align-items: flex-start;
   justify-content: flex-start;
+  position: relative;
+  overflow: hidden;
+  background-color: var(--surface-ink);
+  background-image: var(--study-bg-image);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
+.chat-stage::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(16, 18, 22, 0.72) 0%,
+    rgba(16, 18, 22, 0.34) 44%,
+    rgba(16, 18, 22, 0.12) 100%
+  );
+}
+
+.alfred-stage-3d {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.alfred-stage-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 
 .chat-card {
   width: min(100%, 430px);
   height: min(650px, calc(100dvh - 104px));
   max-height: 100%;
-  background-color: var(--surface-card);
-  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-chat-card);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid var(--border-strong);
   border-radius: 14px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.36);
   display: flex;
   flex-direction: column;
   position: relative;
+  z-index: 2;
 }
 
 .chat-card-header {
@@ -1242,6 +1282,15 @@ pre,
 
   .chat-stage {
     padding: 0;
+  }
+
+  .chat-stage::before {
+    background: linear-gradient(
+      180deg,
+      rgba(16, 18, 22, 0.16) 0%,
+      rgba(16, 18, 22, 0.28) 55%,
+      rgba(16, 18, 22, 0.62) 100%
+    );
   }
 
   .chat-card {

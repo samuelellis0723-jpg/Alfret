@@ -586,13 +586,16 @@ fn strip_blocked_elements(input: &str) -> String {
     current
 }
 
+const MAX_TAG_BYTES: usize = 4096;
+
 fn strip_named_element(input: &str, tag: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
+    let last_gt = input.rfind('>');
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'<' {
+        if bytes[i] == b'<' && last_gt.is_some_and(|gt| i < gt) {
             if let Some((name, is_closing, self_closing, tag_end)) = parse_tag_at(input, i) {
                 if !is_closing && name == tag {
                     if self_closing {
@@ -602,7 +605,8 @@ fn strip_named_element(input: &str, tag: &str) -> String {
                     // Scan forward to matching closing tag.
                     let mut j = tag_end;
                     let mut found_end = bytes.len();
-                    while j < bytes.len() {
+                    let scan_limit = last_gt.unwrap_or(0);
+                    while j < scan_limit {
                         if bytes[j] == b'<' {
                             if let Some((cname, cis_closing, _, cend)) = parse_tag_at(input, j) {
                                 if cis_closing && cname == tag {
@@ -631,11 +635,12 @@ fn render_html_to_markdown(html: &str, base_url: Option<&Url>) -> String {
     let mut out = String::with_capacity(html.len() / 2 + 64);
     let mut link_stack: Vec<Option<String>> = Vec::new();
     let mut link_text_buf = String::new();
+    let last_gt = html.rfind('>');
     let mut i = 0;
     let bytes = html.as_bytes();
 
     while i < bytes.len() {
-        if bytes[i] == b'<' {
+        if bytes[i] == b'<' && last_gt.is_some_and(|gt| i < gt) {
             if let Some((name, is_closing, _self_closing, tag_end)) = parse_tag_at(html, i) {
                 let raw_tag = &html[i..tag_end];
                 let target = if !link_stack.is_empty() && name != "a" {
@@ -745,22 +750,23 @@ fn parse_tag_at(input: &str, start: usize) -> Option<(String, bool, bool, usize)
     if bytes.get(start) != Some(&b'<') {
         return None;
     }
+    let limit = bytes.len().min(start.saturating_add(MAX_TAG_BYTES));
     let mut i = start + 1;
     let is_closing = bytes.get(i) == Some(&b'/');
     if is_closing {
         i += 1;
     }
     let name_start = i;
-    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+    while i < limit && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
         i += 1;
     }
-    if i == name_start {
+    if i == name_start || i >= limit {
         return None;
     }
     let name = input[name_start..i].to_ascii_lowercase();
 
     let mut quote: Option<u8> = None;
-    while i < bytes.len() {
+    while i < limit {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == q {
@@ -768,6 +774,9 @@ fn parse_tag_at(input: &str, start: usize) -> Option<(String, bool, bool, usize)
             }
         } else if b == b'"' || b == b'\'' {
             quote = Some(b);
+        } else if b == b'<' {
+            // Unquoted `<` indicates a malformed/unclosed tag; abort in O(1) to prevent O(N^2) rescanning.
+            return None;
         } else if b == b'>' {
             let mut prev = i.saturating_sub(1);
             while prev > start && bytes[prev].is_ascii_whitespace() {
@@ -815,7 +824,7 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
+        if let Some(semi) = after.as_bytes().iter().take(13).position(|&b| b == b';') {
             if semi > 0 && semi <= 12 {
                 let entity = &after[..semi];
                 if let Some(decoded) = decode_single_entity(entity) {

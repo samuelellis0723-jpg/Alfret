@@ -91,6 +91,7 @@ impl CalendarClient {
         let lines = unfold_ics_lines(raw_ics);
         let mut parsed: Vec<(DateTime<Utc>, CalendarEvent)> = Vec::new();
         let mut in_event = false;
+        let mut nested_depth: usize = 0;
 
         let mut summary = String::new();
         let mut location = String::new();
@@ -101,18 +102,31 @@ impl CalendarClient {
 
         for line in lines {
             let trimmed = line.trim();
-            if trimmed.eq_ignore_ascii_case("BEGIN:VEVENT") {
-                in_event = true;
-                summary.clear();
-                location.clear();
-                description.clear();
-                status.clear();
-                dtstart = None;
-                dtend = None;
+            if !in_event {
+                if trimmed.eq_ignore_ascii_case("BEGIN:VEVENT") {
+                    in_event = true;
+                    nested_depth = 0;
+                    summary.clear();
+                    location.clear();
+                    description.clear();
+                    status.clear();
+                    dtstart = None;
+                    dtend = None;
+                }
                 continue;
             }
-            if trimmed.eq_ignore_ascii_case("END:VEVENT") {
-                if in_event {
+
+            // Track nested components (e.g. VALARM) so their properties never overwrite the parent VEVENT.
+            if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("BEGIN:") {
+                nested_depth += 1;
+                continue;
+            }
+            if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("END:") {
+                if nested_depth > 0 {
+                    nested_depth -= 1;
+                    continue;
+                }
+                if trimmed.eq_ignore_ascii_case("END:VEVENT") {
                     in_event = false;
                     if status.eq_ignore_ascii_case("CANCELLED") {
                         continue;
@@ -147,7 +161,7 @@ impl CalendarClient {
                 continue;
             }
 
-            if !in_event {
+            if nested_depth > 0 {
                 continue;
             }
             let Some((left, value)) = split_ics_property(&line) else {

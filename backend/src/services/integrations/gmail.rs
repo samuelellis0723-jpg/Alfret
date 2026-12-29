@@ -200,12 +200,24 @@ impl GmailClient {
         let mut all_secrets = extra_secrets.to_vec();
         all_secrets.push(self.app_password.clone());
 
-        let (preview_body, truncated) = truncate_utf8_bytes(&body_clean, 180);
-        let suffix = if truncated { "..." } else { "" };
-        let raw_desc = format!(
-            "Enviar correo a {to_clean} — Asunto: \"{subject_clean}\"\nVista previa: {preview_body}{suffix}"
+        // Redact the full fields BEFORE truncating so secrets straddling the preview
+        // boundary are completely redacted instead of sliced in half.
+        let safe_to = SafetyGuard::redact_with_secrets(&to_clean, &all_secrets);
+        let safe_subject = SafetyGuard::redact_with_secrets(&subject_clean, &all_secrets);
+        let redacted_body = SafetyGuard::redact_with_secrets(&body_clean, &all_secrets);
+        let preview_body = truncate_preview_preserving_redaction(&redacted_body, 180);
+        let omitted_bytes = redacted_body.len().saturating_sub(preview_body.len());
+        let suffix = if omitted_bytes > 0 {
+            format!(
+                "... (+{omitted_bytes} bytes adicionales omitidos en vista previa; total cuerpo: {} bytes)",
+                body_clean.len()
+            )
+        } else {
+            String::new()
+        };
+        let redacted_desc = format!(
+            "Enviar correo a {safe_to} — Asunto: \"{safe_subject}\"\nVista previa: {preview_body}{suffix}"
         );
-        let redacted_desc = SafetyGuard::redact_with_secrets(&raw_desc, &all_secrets);
 
         Ok(PendingAction::new(
             "gmail_send",
@@ -294,6 +306,28 @@ impl GmailClient {
             std::slice::from_ref(&self.app_password),
         ))
     }
+}
+
+fn truncate_preview_preserving_redaction(redacted: &str, max_bytes: usize) -> String {
+    let (mut preview, truncated) = truncate_utf8_bytes(redacted, max_bytes);
+    if !truncated {
+        return preview;
+    }
+    if let Some(open) = preview.rfind('[') {
+        if !preview[open..].contains(']') && redacted[open..].starts_with("[REDACTED") {
+            if let Some(rel_close) = redacted[open..].find(']') {
+                let end = open + rel_close + 1;
+                if end <= redacted.len() && end - open <= 32 {
+                    preview = redacted[..end].to_string();
+                } else {
+                    preview.truncate(open);
+                }
+            } else {
+                preview.truncate(open);
+            }
+        }
+    }
+    preview
 }
 
 fn ensure_crypto_provider() {

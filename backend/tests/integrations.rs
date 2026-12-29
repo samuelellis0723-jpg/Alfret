@@ -600,3 +600,106 @@ async fn orchestrator_exposes_phase2_tools_and_handles_unconfigured_gmail_calend
         "expected graceful unconfigured execution message, got: {exec_msg}"
     );
 }
+
+#[test]
+fn html_to_markdown_handles_adversarial_unclosed_tags_and_ampersands_linearly() {
+    use std::time::{Duration, Instant};
+
+    let unclosed_tags = format!("<p>{}</p>", "<a ".repeat(10_000));
+    let unclosed_tags_with_gt = format!("<p>{}>", "<a ".repeat(10_000));
+    let many_amps = format!("<p>{};</p>", "&".repeat(10_000));
+
+    let start = Instant::now();
+    let p1 = WebTools::html_to_markdown(&unclosed_tags, "https://example.com/");
+    let p2 = WebTools::html_to_markdown(&unclosed_tags_with_gt, "https://example.com/");
+    let p3 = WebTools::html_to_markdown(&many_amps, "https://example.com/");
+    let elapsed = start.elapsed();
+
+    assert!(!p1.markdown.is_empty());
+    assert!(!p2.markdown.is_empty());
+    assert!(p3.markdown.contains('&'));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "adversarial HTML took too long (possible O(N^2)): {elapsed:?}"
+    );
+}
+
+#[test]
+fn gmail_prepare_send_redacts_secret_straddling_preview_boundary_and_reports_omitted_bytes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = secret_store_from(
+        &tmp,
+        "gmail_boundary.env",
+        &[
+            ("GMAIL_ADDRESS", "sender@gmail.com"),
+            ("GMAIL_APP_PASSWORD", "app-pass-boundary-check"),
+        ],
+    );
+    let client = GmailClient::from_secrets(&store).expect("gmail client");
+
+    // Place a secret on a word boundary starting at byte 175 so both the raw secret
+    // and its `[REDACTED_KEY]` replacement straddle the 180-byte preview cutoff,
+    // followed by extra text so the confirmation description reports omitted bytes.
+    let prefix = format!("{} ", "A".repeat(174));
+    let straddling_secret = "sk-or-v1-straddlingsecret1234567890abcdef";
+    let body = format!("{prefix}{straddling_secret} y texto adicional oculto al final del correo.");
+    let action = client
+        .prepare_send("dest@example.com", "Asunto largo", &body)
+        .expect("prepare send");
+
+    assert!(
+        !action.description.contains("sk-or-v1-"),
+        "partial secret prefix leaked across truncation boundary: {}",
+        action.description
+    );
+    assert!(
+        !action.description.contains("straddlingsecret"),
+        "secret leaked in confirmation preview: {}",
+        action.description
+    );
+    assert!(
+        action.description.contains("[REDACTED_KEY]"),
+        "full redaction token should be preserved intact: {}",
+        action.description
+    );
+    assert!(
+        action.description.contains("bytes adicionales omitidos"),
+        "expected omitted byte count warning in description: {}",
+        action.description
+    );
+    assert!(
+        action.description.contains(&format!("total cuerpo: {} bytes", body.len())),
+        "expected total body byte count in description: {}",
+        action.description
+    );
+}
+
+#[test]
+fn calendar_parse_ics_ignores_nested_valarm_properties() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+    let raw_ics = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "BEGIN:VEVENT\r\n",
+        "SUMMARY:Cena de equipo\r\n",
+        "DESCRIPTION:Confirmar asistencia antes del mediodia\r\n",
+        "LOCATION:Restaurante Central\r\n",
+        "DTSTART:20261230T200000Z\r\n",
+        "DTEND:20261230T220000Z\r\n",
+        "BEGIN:VALARM\r\n",
+        "ACTION:DISPLAY\r\n",
+        "DESCRIPTION:This is an event reminder\r\n",
+        "SUMMARY:Alarma falsa\r\n",
+        "LOCATION:Lugar falso\r\n",
+        "TRIGGER:-PT30M\r\n",
+        "END:VALARM\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n",
+    );
+
+    let events = CalendarClient::parse_ics(raw_ics, now, 7);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].summary, "Cena de equipo");
+    assert_eq!(events[0].description, "Confirmar asistencia antes del mediodia");
+    assert_eq!(events[0].location, "Restaurante Central");
+}

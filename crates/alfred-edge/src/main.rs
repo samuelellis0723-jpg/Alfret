@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use alfred_edge::hardware::HardwareController;
-use alfred_edge::ws_client::{run_daemon, EdgeConfig, DEFAULT_ENV_FILE};
+use alfred_edge::ws_client::{log_line, run_daemon, EdgeConfig, DEFAULT_ENV_FILE};
 
 #[tokio::main]
 async fn main() {
@@ -41,7 +41,7 @@ async fn main() {
     let config = match EdgeConfig::load(&env_path) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("[alfred-edge] configuration error: {err}");
+            log_line(&format!("[alfred-edge] configuration error: {err}"));
             std::process::exit(1);
         }
     };

@@ -1,11 +1,14 @@
-use std::path::Path;
-use std::sync::Arc;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alfred_core::{EdgeCommand, EdgeMessage, EdgeReply, EdgeSyncPayload, SecretStore};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use tokio::time::MissedTickBehavior;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -16,11 +19,16 @@ use crate::hardware::HardwareController;
 
 pub const DEFAULT_ENV_FILE: &str = "/data/adb/alfred/keys.env";
 pub const DEFAULT_DEVICE: &str = "moto-g31";
+pub const MAX_LOG_BYTES: u64 = 256 * 1024;
+pub const STABLE_SESSION_THRESHOLD: Duration = Duration::from_secs(30);
 const ALFRED_TOKEN_HEADER: &str = "X-Alfred-Token";
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const TELEMETRY_INTERVAL: Duration = Duration::from_secs(30);
+const OUTBOUND_QUEUE_CAP: usize = 32;
 
 /// Runtime configuration loaded from `/data/adb/alfred/keys.env` (or `ALFRED_EDGE_ENV_FILE`).
 #[derive(Debug, Clone)]
@@ -28,6 +36,7 @@ pub struct EdgeConfig {
     pub ws_url: String,
     pub access_token: String,
     pub device: String,
+    pub connect_timeout: Duration,
     pub heartbeat_interval: Duration,
     pub telemetry_interval: Duration,
     pub min_backoff: Duration,
@@ -58,6 +67,7 @@ impl EdgeConfig {
             ws_url,
             access_token,
             device,
+            connect_timeout: CONNECT_TIMEOUT,
             heartbeat_interval: HEARTBEAT_INTERVAL,
             telemetry_interval: TELEMETRY_INTERVAL,
             min_backoff: MIN_BACKOFF,
@@ -71,45 +81,127 @@ pub fn next_backoff(current: Duration, max: Duration) -> Duration {
     current.saturating_mul(2).min(max)
 }
 
+/// Computes `(sleep_delay, next_backoff_state)` after a reconnectable session exit.
+/// Resets to `min_backoff` (without doubling on the same iteration) only when the session
+/// stayed connected for at least `stable_threshold`.
+pub fn compute_reconnect_delay(
+    current: Duration,
+    connected_for: Option<Duration>,
+    min_backoff: Duration,
+    max_backoff: Duration,
+    stable_threshold: Duration,
+) -> (Duration, Duration) {
+    if connected_for.is_some_and(|d| d >= stable_threshold) {
+        (min_backoff, min_backoff)
+    } else {
+        let next = next_backoff(current, max_backoff);
+        (current, next)
+    }
+}
+
+/// Writes a log line to `ALFRED_EDGE_LOG_FILE` (with bounded rotation at [`MAX_LOG_BYTES`])
+/// when configured, falling back to stderr otherwise.
+pub fn log_line(msg: &str) {
+    static LOG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let path = LOG_PATH.get_or_init(|| {
+        std::env::var("ALFRED_EDGE_LOG_FILE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(log_path) = path {
+        if append_rotated_log(log_path, msg, MAX_LOG_BYTES).is_ok() {
+            return;
+        }
+    }
+    eprintln!("{msg}");
+}
+
+/// Appends `line` to `path`, rotating `path` -> `path.1` beforehand if its size exceeds `max_bytes`.
+pub fn append_rotated_log(path: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
+    static LOG_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() > max_bytes {
+            let mut backup = path.as_os_str().to_os_string();
+            backup.push(".1");
+            let backup_path = PathBuf::from(backup);
+            match fs::rename(path, &backup_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    writeln!(file, "{line}")
+}
+
 /// Runs the outbound WebSocket daemon loop with exponential backoff (`1s..30s`).
 pub async fn run_daemon(config: EdgeConfig, hw: Arc<HardwareController>) {
     let connect_url = build_connect_url(&config.ws_url, &config.device);
     let mut backoff = config.min_backoff;
 
     loop {
-        match run_session(&connect_url, &config, &hw).await {
+        let (delay, next_backoff_state) = match run_session(&connect_url, &config, &hw).await {
             Ok(SessionExit::Shutdown) => {
-                eprintln!("[alfred-edge] shutdown requested; exiting cleanly");
+                log_line("[alfred-edge] shutdown requested; exiting cleanly");
                 return;
             }
-            Ok(SessionExit::ConnectedThenClosed) => {
-                backoff = config.min_backoff;
-                eprintln!(
-                    "[alfred-edge] connection closed; reconnecting in {}s",
-                    backoff.as_secs()
+            Ok(SessionExit::ConnectedThenClosed { connected_for }) => {
+                let (delay, next) = compute_reconnect_delay(
+                    backoff,
+                    Some(connected_for),
+                    config.min_backoff,
+                    config.max_backoff,
+                    STABLE_SESSION_THRESHOLD,
                 );
+                log_line(&format!(
+                    "[alfred-edge] connection closed after {}s; reconnecting in {}s",
+                    connected_for.as_secs(),
+                    delay.as_secs()
+                ));
+                (delay, next)
             }
             Err(err) => {
-                eprintln!(
-                    "[alfred-edge] session error: {err}; retrying in {}s",
-                    backoff.as_secs()
+                let (delay, next) = compute_reconnect_delay(
+                    backoff,
+                    None,
+                    config.min_backoff,
+                    config.max_backoff,
+                    STABLE_SESSION_THRESHOLD,
                 );
+                log_line(&format!(
+                    "[alfred-edge] session error: {err}; retrying in {}s",
+                    delay.as_secs()
+                ));
+                (delay, next)
             }
-        }
+        };
 
+        backoff = next_backoff_state;
         tokio::select! {
-            _ = tokio::time::sleep(backoff) => {}
+            _ = tokio::time::sleep(delay) => {}
             _ = shutdown_signal() => {
-                eprintln!("[alfred-edge] shutdown signal received during backoff");
+                log_line("[alfred-edge] shutdown signal received during backoff");
                 return;
             }
         }
-        backoff = next_backoff(backoff, config.max_backoff);
     }
 }
 
 enum SessionExit {
-    ConnectedThenClosed,
+    ConnectedThenClosed { connected_for: Duration },
     Shutdown,
 }
 
@@ -125,17 +217,29 @@ async fn run_session(
         .map_err(|_| "ALFRED_ACCESS_TOKEN contiene caracteres inválidos para cabecera HTTP".to_string())?;
     req.headers_mut().insert(ALFRED_TOKEN_HEADER, token_val);
 
-    let (ws_stream, _) = connect_async(req)
+    let (ws_stream, _) = tokio::time::timeout(config.connect_timeout, connect_async(req))
         .await
+        .map_err(|_| {
+            format!(
+                "timeout conectando a {connect_url} ({}s)",
+                config.connect_timeout.as_secs()
+            )
+        })?
         .map_err(|err| format!("fallo conectando a {connect_url}: {err}"))?;
-    eprintln!("[alfred-edge] connected device={}", config.device);
+    log_line(&format!("[alfred-edge] connected device={}", config.device));
 
+    let connected_at = Instant::now();
+    let mut last_inbound = connected_at;
+    let inbound_timeout = config.heartbeat_interval.saturating_mul(3);
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<EdgeMessage>(OUTBOUND_QUEUE_CAP);
 
     // Emit initial telemetry snapshot right after connecting.
     let initial_tel = make_telemetry_msg(hw);
     if send_edge_msg(&mut ws_tx, &initial_tel).await.is_err() {
-        return Ok(SessionExit::ConnectedThenClosed);
+        return Ok(SessionExit::ConnectedThenClosed {
+            connected_for: connected_at.elapsed(),
+        });
     }
 
     let mut hb_tick = tokio::time::interval(config.heartbeat_interval);
@@ -149,8 +253,15 @@ async fn run_session(
     loop {
         tokio::select! {
             _ = shutdown_signal() => {
-                let _ = ws_tx.send(Message::Close(None)).await;
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, ws_tx.send(Message::Close(None))).await;
                 return Ok(SessionExit::Shutdown);
+            }
+            _ = tokio::time::sleep_until(last_inbound + inbound_timeout) => {
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, ws_tx.send(Message::Close(None))).await;
+                return Err(format!(
+                    "sin tramas entrantes durante {}ms (heartbeat timeout)",
+                    last_inbound.elapsed().as_millis()
+                ));
             }
             _ = hb_tick.tick() => {
                 let hb = EdgeMessage {
@@ -160,62 +271,92 @@ async fn run_session(
                     timestamp_ms: now_unix_ms(),
                 };
                 if send_edge_msg(&mut ws_tx, &hb).await.is_err() {
-                    return Ok(SessionExit::ConnectedThenClosed);
+                    return Ok(SessionExit::ConnectedThenClosed {
+                        connected_for: connected_at.elapsed(),
+                    });
                 }
             }
             _ = tel_tick.tick() => {
                 let tel = make_telemetry_msg(hw);
                 if send_edge_msg(&mut ws_tx, &tel).await.is_err() {
-                    return Ok(SessionExit::ConnectedThenClosed);
+                    return Ok(SessionExit::ConnectedThenClosed {
+                        connected_for: connected_at.elapsed(),
+                    });
+                }
+            }
+            Some(out_msg) = outbound_rx.recv() => {
+                if send_edge_msg(&mut ws_tx, &out_msg).await.is_err() {
+                    return Ok(SessionExit::ConnectedThenClosed {
+                        connected_for: connected_at.elapsed(),
+                    });
                 }
             }
             maybe_frame = ws_rx.next() => {
                 let Some(Ok(frame)) = maybe_frame else {
-                    return Ok(SessionExit::ConnectedThenClosed);
+                    return Ok(SessionExit::ConnectedThenClosed {
+                        connected_for: connected_at.elapsed(),
+                    });
                 };
                 match frame {
                     Message::Text(text) => {
-                        if let Some(reply_msg) = handle_incoming_text(&text, hw).await {
+                        last_inbound = Instant::now();
+                        if let Some(reply_msg) = handle_incoming_text(&text, hw, &outbound_tx) {
                             if send_edge_msg(&mut ws_tx, &reply_msg).await.is_err() {
-                                return Ok(SessionExit::ConnectedThenClosed);
+                                return Ok(SessionExit::ConnectedThenClosed {
+                                    connected_for: connected_at.elapsed(),
+                                });
                             }
                         }
                     }
                     Message::Ping(data) => {
+                        last_inbound = Instant::now();
                         if ws_tx.send(Message::Pong(data)).await.is_err() {
-                            return Ok(SessionExit::ConnectedThenClosed);
+                            return Ok(SessionExit::ConnectedThenClosed {
+                                connected_for: connected_at.elapsed(),
+                            });
                         }
                     }
-                    Message::Close(_) => {
-                        return Ok(SessionExit::ConnectedThenClosed);
+                    Message::Pong(_) | Message::Binary(_) => {
+                        last_inbound = Instant::now();
                     }
-                    Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
+                    Message::Close(_) => {
+                        return Ok(SessionExit::ConnectedThenClosed {
+                            connected_for: connected_at.elapsed(),
+                        });
+                    }
+                    Message::Frame(_) => {}
                 }
             }
         }
     }
 }
 
-async fn handle_incoming_text(text: &str, hw: &Arc<HardwareController>) -> Option<EdgeMessage> {
+fn handle_incoming_text(
+    text: &str,
+    hw: &Arc<HardwareController>,
+    outbound_tx: &mpsc::Sender<EdgeMessage>,
+) -> Option<EdgeMessage> {
     let msg = serde_json::from_str::<EdgeMessage>(text).ok()?;
     match msg.kind.as_str() {
         "sync_payload" => {
             if let Ok(sync) = serde_json::from_value::<EdgeSyncPayload>(msg.payload) {
                 // Never log raw keys or note bodies.
-                eprintln!(
+                log_line(&format!(
                     "[alfred-edge] sync_payload received source={} notes={} groq_configured={}",
                     sync.source,
                     sync.notes.len(),
                     sync.groq_api_key.is_some()
-                );
+                ));
             }
             None
         }
-        "rpc_request" => {
-            let reply = match serde_json::from_value::<EdgeCommand>(msg.payload) {
-                Ok(cmd) => {
+        "rpc_request" => match serde_json::from_value::<EdgeCommand>(msg.payload) {
+            Ok(cmd) => {
+                let hw_clone = Arc::clone(hw);
+                let tx = outbound_tx.clone();
+                let reply_id = msg.id;
+                tokio::spawn(async move {
                     let action_name = cmd.action.clone();
-                    let hw_clone = Arc::clone(hw);
                     let res = tokio::task::spawn_blocking(move || hw_clone.exec(&cmd))
                         .await
                         .unwrap_or_else(|err| EdgeReply {
@@ -223,22 +364,35 @@ async fn handle_incoming_text(text: &str, hw: &Arc<HardwareController>) -> Optio
                             message: format!("error interno ejecutando `{action_name}`: {err}"),
                             data: None,
                         });
-                    eprintln!("[alfred-edge] rpc action={} ok={}", action_name, res.ok);
-                    res
-                }
-                Err(err) => EdgeReply {
+                    log_line(&format!(
+                        "[alfred-edge] rpc action={} ok={}",
+                        action_name, res.ok
+                    ));
+                    let reply_msg = EdgeMessage {
+                        id: reply_id,
+                        kind: "rpc_reply".to_string(),
+                        payload: serde_json::to_value(res)
+                            .unwrap_or_else(|_| json!({ "ok": false })),
+                        timestamp_ms: now_unix_ms(),
+                    };
+                    let _ = tx.send(reply_msg).await;
+                });
+                None
+            }
+            Err(err) => {
+                let reply = EdgeReply {
                     ok: false,
                     message: format!("payload rpc_request inválido: {err}"),
                     data: None,
-                },
-            };
-            Some(EdgeMessage {
-                id: msg.id,
-                kind: "rpc_reply".to_string(),
-                payload: serde_json::to_value(reply).unwrap_or_else(|_| json!({ "ok": false })),
-                timestamp_ms: now_unix_ms(),
-            })
-        }
+                };
+                Some(EdgeMessage {
+                    id: msg.id,
+                    kind: "rpc_reply".to_string(),
+                    payload: serde_json::to_value(reply).unwrap_or_else(|_| json!({ "ok": false })),
+                    timestamp_ms: now_unix_ms(),
+                })
+            }
+        },
         "heartbeat_ack" | "capture_ack" => None,
         _ => None,
     }

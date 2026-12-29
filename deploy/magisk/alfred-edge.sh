@@ -59,8 +59,11 @@ if [ -f "$PID_FILE" ]; then
 fi
 
 rotate_log
+touch "$LOG_FILE"
+chmod 0600 "$LOG_FILE"
 export ALFRED_EDGE_ENV_FILE="$ENV_FILE"
-nohup "$BIN" >> "$LOG_FILE" 2>&1 < /dev/null &
+export ALFRED_EDGE_LOG_FILE="$LOG_FILE"
+nohup "$BIN" > /dev/null 2>&1 < /dev/null &
 new_pid=$!
 echo "$new_pid" > "$PID_FILE"
 chmod 0600 "$PID_FILE" "$LOG_FILE" 2>/dev/null || true

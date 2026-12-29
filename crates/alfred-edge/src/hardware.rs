@@ -1,8 +1,10 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use alfred_core::{EdgeCommand, EdgeReply, SafetyGuard};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -14,6 +16,9 @@ use serde_json::{json, Value};
 const BATTERY_UEVENT_PATH: &str = "/sys/class/power_supply/battery/uevent";
 const MEMINFO_PATH: &str = "/proc/meminfo";
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CAPTURE_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 const TORCH_SYSFS_CANDIDATES: &[&str] = &[
     "/sys/class/leds/flashlight/brightness",
@@ -36,6 +41,14 @@ pub struct CmdOutput {
 /// Abstraction over OS process execution and sysfs/procfs file access for deterministic testing.
 pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[&str]) -> io::Result<CmdOutput>;
+    fn run_with_timeout(
+        &self,
+        program: &str,
+        args: &[&str],
+        _timeout: Duration,
+    ) -> io::Result<CmdOutput> {
+        self.run(program, args)
+    }
     fn read_file(&self, path: &str) -> io::Result<String>;
     fn write_file(&self, path: &str, content: &str) -> io::Result<()>;
 }
@@ -44,13 +57,73 @@ pub trait CommandRunner: Send + Sync {
 #[derive(Debug, Default)]
 pub struct SystemRunner;
 
+impl SystemRunner {
+    fn timeout_for(program: &str) -> Duration {
+        if program.ends_with("uiautomator") || program.ends_with("screencap") {
+            CAPTURE_COMMAND_TIMEOUT
+        } else {
+            DEFAULT_COMMAND_TIMEOUT
+        }
+    }
+}
+
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[&str]) -> io::Result<CmdOutput> {
-        let output = Command::new(program).args(args).output()?;
+        self.run_with_timeout(program, args, Self::timeout_for(program))
+    }
+
+    fn run_with_timeout(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> io::Result<CmdOutput> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("comando `{program}` excedió timeout de {}ms", timeout.as_millis()),
+                    ));
+                }
+                None => thread::sleep(CHILD_POLL_INTERVAL),
+            }
+        };
+
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr_bytes = stderr_reader.join().unwrap_or_default();
         Ok(CmdOutput {
-            success: output.status.success(),
-            stdout: output.stdout,
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            success: status.success(),
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
         })
     }
 
@@ -215,7 +288,11 @@ impl HardwareController {
     pub fn ui_tree(&self) -> Result<UiTreeSnapshot, String> {
         let out = self
             .runner
-            .run("/system/bin/uiautomator", &["dump", "/dev/tty"])
+            .run_with_timeout(
+                "/system/bin/uiautomator",
+                &["dump", "/dev/tty"],
+                CAPTURE_COMMAND_TIMEOUT,
+            )
             .map_err(|err| format!("no se pudo ejecutar uiautomator: {err}"))?;
         if !out.success {
             let detail = if out.stderr.is_empty() {
@@ -229,7 +306,7 @@ impl HardwareController {
         if !xml.contains("<hierarchy") && !xml.contains("<node") {
             return Err("salida de uiautomator sin jerarquía XML válida".to_string());
         }
-        Ok(parse_uiautomator_xml(&xml))
+        parse_uiautomator_xml(&xml)
     }
 
     /// Executes an [`EdgeCommand`] enforcing allowlists, bounds checks, confirmation flags, and fail-closed guards.
@@ -271,30 +348,53 @@ impl HardwareController {
         }
     }
 
-    fn exec_screencap(&self) -> EdgeReply {
-        // Fail-closed: verify UI tree before capturing any pixels.
-        let tree = match self.ui_tree() {
-            Ok(t) => t,
-            Err(err) => {
-                return err_reply(format!(
-                    "captura bloqueada (fail-closed): no se pudo verificar ui_tree ({err})"
-                ));
-            }
-        };
+    fn verify_screencap_ui_tree(&self, phase: &str) -> Result<(), EdgeReply> {
+        let tree = self.ui_tree().map_err(|err| {
+            err_reply(format!(
+                "captura bloqueada (fail-closed, {phase}): no se pudo verificar ui_tree ({err})"
+            ))
+        })?;
         if tree.password_field_present {
-            return EdgeReply {
+            return Err(EdgeReply {
                 ok: false,
-                message: "captura bloqueada (fail-closed): campo de contraseña visible en pantalla"
-                    .to_string(),
+                message: format!(
+                    "captura bloqueada (fail-closed, {phase}): campo de contraseña visible en pantalla"
+                ),
                 data: Some(json!({
                     "blocked": true,
                     "reason": "password_field_present",
+                    "phase": phase,
                     "filtered_password_nodes": tree.filtered_password_nodes,
                 })),
-            };
+            });
+        }
+        if tree.nodes.is_empty() {
+            return Err(EdgeReply {
+                ok: false,
+                message: format!(
+                    "captura bloqueada (fail-closed, {phase}): jerarquía ui_tree vacía"
+                ),
+                data: Some(json!({
+                    "blocked": true,
+                    "reason": "empty_ui_tree",
+                    "phase": phase,
+                })),
+            });
+        }
+        Ok(())
+    }
+
+    fn exec_screencap(&self) -> EdgeReply {
+        // Fail-closed: verify UI tree before capturing any pixels.
+        if let Err(reply) = self.verify_screencap_ui_tree("pre") {
+            return reply;
         }
 
-        let out = match self.runner.run("/system/bin/screencap", &["-p"]) {
+        let out = match self.runner.run_with_timeout(
+            "/system/bin/screencap",
+            &["-p"],
+            CAPTURE_COMMAND_TIMEOUT,
+        ) {
             Ok(o) => o,
             Err(err) => return err_reply(format!("no se pudo ejecutar screencap: {err}")),
         };
@@ -303,6 +403,12 @@ impl HardwareController {
         }
         if !out.stdout.starts_with(PNG_MAGIC) {
             return err_reply("screencap devolvió datos que no son PNG válido".to_string());
+        }
+
+        // Fail-closed TOCTOU mitigation: re-check UI tree after capture and discard PNG on failure.
+        if let Err(reply) = self.verify_screencap_ui_tree("post") {
+            drop(out);
+            return reply;
         }
 
         let encoded = BASE64_STANDARD.encode(&out.stdout);
@@ -711,36 +817,49 @@ pub fn parse_meminfo(raw: &str) -> MemoryTelemetry {
     out
 }
 
-/// Parses `uiautomator` XML, dropping every `password="true"` node completely and redacting
-/// remaining text fields with [`SafetyGuard::redact`].
-pub fn parse_uiautomator_xml(raw: &str) -> UiTreeSnapshot {
-    let slice = match (raw.find("<hierarchy"), raw.rfind("</hierarchy>")) {
-        (Some(start), Some(end)) if end >= start => &raw[start..end + "</hierarchy>".len()],
-        _ => raw,
-    };
+/// Parses `uiautomator` XML, failing on truncated hierarchies or unclosed `<node>` tags,
+/// dropping every `password="true"` node and its descendants, and redacting remaining text
+/// fields with [`SafetyGuard::redact`].
+pub fn parse_uiautomator_xml(raw: &str) -> Result<UiTreeSnapshot, String> {
+    let slice = find_hierarchy_slice(raw)?;
 
     let mut snapshot = UiTreeSnapshot::default();
-    let bytes = slice.as_bytes();
     let mut i = 0;
+    let mut password_depth: usize = 0;
 
-    while i < bytes.len() {
-        let Some(rel_start) = slice[i..].find("<node") else {
-            break;
-        };
-        let tag_start = i + rel_start;
-        let after_name = tag_start + "<node".len();
-        if let Some(next_ch) = slice[after_name..].chars().next() {
-            if !next_ch.is_whitespace() && next_ch != '>' && next_ch != '/' {
-                i = after_name;
-                continue;
-            }
+    while let Some((is_close, tag_start)) = find_next_node_tag(slice, i) {
+        if is_close {
+            let after_name = tag_start + "</node".len();
+            let Some(close_end) = find_tag_end(slice, after_name) else {
+                return Err("jerarquía XML truncada: etiqueta </node sin cerrar".to_string());
+            };
+            i = close_end + 1;
+            password_depth = password_depth.saturating_sub(1);
+            continue;
         }
 
+        let after_name = tag_start + "<node".len();
         let Some(tag_end) = find_tag_end(slice, after_name) else {
-            break;
+            return Err("jerarquía XML truncada: etiqueta <node sin cerrar".to_string());
         };
-        let attrs_raw = slice[after_name..tag_end].trim_end_matches('/').trim();
+        let inner = &slice[after_name..tag_end];
+        let trimmed_inner = inner.trim_end();
+        let self_closing = trimmed_inner.ends_with('/');
+        let attrs_raw = if self_closing {
+            trimmed_inner.strip_suffix('/').unwrap_or(trimmed_inner).trim()
+        } else {
+            trimmed_inner.trim()
+        };
         i = tag_end + 1;
+
+        if password_depth > 0 {
+            snapshot.password_field_present = true;
+            snapshot.filtered_password_nodes += 1;
+            if !self_closing {
+                password_depth += 1;
+            }
+            continue;
+        }
 
         let attrs = parse_xml_attributes(attrs_raw);
         let is_password = attrs
@@ -749,6 +868,9 @@ pub fn parse_uiautomator_xml(raw: &str) -> UiTreeSnapshot {
         if is_password {
             snapshot.password_field_present = true;
             snapshot.filtered_password_nodes += 1;
+            if !self_closing {
+                password_depth = 1;
+            }
             continue;
         }
 
@@ -802,7 +924,68 @@ pub fn parse_uiautomator_xml(raw: &str) -> UiTreeSnapshot {
         }
     }
 
-    snapshot
+    Ok(snapshot)
+}
+
+fn find_hierarchy_slice(raw: &str) -> Result<&str, String> {
+    let mut search = 0;
+    while let Some(rel) = raw[search..].find("<hierarchy") {
+        let start = search + rel;
+        let after = start + "<hierarchy".len();
+        let valid_boundary = raw[after..]
+            .chars()
+            .next()
+            .is_none_or(|ch| ch.is_whitespace() || ch == '>' || ch == '/');
+        if !valid_boundary {
+            search = after;
+            continue;
+        }
+        let Some(open_end) = find_tag_end(raw, after) else {
+            return Err("jerarquía XML truncada: etiqueta <hierarchy sin cerrar".to_string());
+        };
+        if raw[after..open_end].trim_end().ends_with('/') {
+            return Ok(&raw[start..=open_end]);
+        }
+        let close_tag = "</hierarchy>";
+        let Some(rel_close) = raw[open_end + 1..].rfind(close_tag) else {
+            return Err("jerarquía XML truncada: falta </hierarchy>".to_string());
+        };
+        let close_end = open_end + 1 + rel_close + close_tag.len();
+        return Ok(&raw[start..close_end]);
+    }
+    Ok(raw)
+}
+
+fn find_next_node_tag(s: &str, from: usize) -> Option<(bool, usize)> {
+    let mut cursor = from;
+    while cursor < s.len() {
+        let next_open = s[cursor..].find("<node").map(|o| (false, cursor + o));
+        let next_close = s[cursor..].find("</node").map(|o| (true, cursor + o));
+        let (is_close, pos) = match (next_open, next_close) {
+            (Some(a), Some(b)) => {
+                if a.1 <= b.1 {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        let prefix_len = if is_close { "</node".len() } else { "<node".len() };
+        let after = pos + prefix_len;
+        let valid_boundary = match s[after..].chars().next() {
+            None => true,
+            Some(ch) if is_close => ch.is_whitespace() || ch == '>',
+            Some(ch) => ch.is_whitespace() || ch == '>' || ch == '/',
+        };
+        if valid_boundary {
+            return Some((is_close, pos));
+        }
+        cursor = after;
+    }
+    None
 }
 
 fn find_tag_end(s: &str, start: usize) -> Option<usize> {
@@ -813,6 +996,7 @@ fn find_tag_end(s: &str, start: usize) -> Option<usize> {
             Some(q) if b == q => quote = None,
             Some(_) => {}
             None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'<' => return None,
             None if b == b'>' => return Some(idx),
             None => {}
         }

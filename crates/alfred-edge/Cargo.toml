@@ -1,0 +1,11 @@
+[package]
+name = "alfred-edge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alfred-core = { path = "../alfred-core" }
+
+[lints]
+workspace = true

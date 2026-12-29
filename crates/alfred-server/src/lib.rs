@@ -1,0 +1,1 @@
+//! Alfred server library stub.

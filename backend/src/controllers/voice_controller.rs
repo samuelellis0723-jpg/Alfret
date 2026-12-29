@@ -13,10 +13,17 @@ use crate::services::voice::{SttError, TtsError};
 
 pub async fn voice_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let stt = state.voice.stt.status();
+    let tts = state.voice.tts.status();
     Json(json!({
         "stt": stt,
         "tts": {
-            "enabled": true,
+            "engine": tts.engine,
+            "kokoro_dir": tts.kokoro_dir,
+            "model_path": tts.model_path,
+            "model_installed": tts.model_installed,
+            "voices_installed": tts.voices_installed,
+            "ready": tts.ready,
+            "enabled": tts.ready,
             "cache_dir": state.config.tts_cache_dir,
         }
     }))
@@ -71,15 +78,12 @@ pub async fn voice_speak(
     match state
         .voice
         .tts
-        .synthesize_mp3(&req.text, req.voice.as_deref())
+        .synthesize_wav(&req.text, req.voice.as_deref())
         .await
     {
-        Ok((mp3_bytes, chosen_voice, cache_hit)) => {
+        Ok((wav_bytes, chosen_voice, cache_hit)) => {
             let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("audio/mpeg"),
-            );
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
             if let Ok(val) = HeaderValue::from_str(&chosen_voice) {
                 headers.insert("X-Alfred-Voice", val);
             }
@@ -87,9 +91,14 @@ pub async fn voice_speak(
                 "X-Alfred-Cache-Hit",
                 HeaderValue::from_static(if cache_hit { "true" } else { "false" }),
             );
-            (StatusCode::OK, headers, Body::from(mp3_bytes)).into_response()
+            (StatusCode::OK, headers, Body::from(wav_bytes)).into_response()
         }
         Err(TtsError::EmptyText) => api_error(StatusCode::BAD_REQUEST, "text cannot be empty"),
-        Err(err) => api_error(StatusCode::BAD_GATEWAY, &err.to_string()),
+        Err(TtsError::InvalidVoice(msg)) => api_error(StatusCode::BAD_REQUEST, &msg),
+        Err(TtsError::ModelNotInstalled { path }) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("TTS model or voice not installed at {}", path.display()),
+        ),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }

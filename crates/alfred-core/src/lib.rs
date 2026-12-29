@@ -1,7 +1,9 @@
+pub mod llm;
 pub mod safety;
 pub mod secrets;
 pub mod types;
 
+pub use llm::{LlmError, LlmRouter};
 pub use safety::{SafetyError, SafetyGuard};
 pub use secrets::{SecretError, SecretStore};
 pub use types::{

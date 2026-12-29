@@ -29,10 +29,14 @@ const SYNC_VAULT_NOTES: &[&str] = &["SOUL.md", "Inicio.md", "50-Agenda/Recordato
 pub const SAFE_EDGE_ACTIONS: &[&str] = &[
     "telemetry",
     "ui_tree",
+    "screencap",
     "flashlight",
     "vibrate",
     "volume",
     "media",
+    "alarm",
+    "launch_app",
+    "battery_guard",
 ];
 
 /// Sensitive touch/input actions that ALWAYS require `ConfirmationGate` approval.

@@ -298,11 +298,19 @@ impl BrainOrchestrator {
                     .unwrap_or_default()
                     .trim()
                     .to_ascii_lowercase();
-                let args = action
+                let mut args = action
                     .payload
                     .get("args")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                if is_sensitive_action(&cmd_action) {
+                    let mut map = match args {
+                        Value::Object(map) => map,
+                        _ => serde_json::Map::new(),
+                    };
+                    map.insert("confirmed".to_string(), Value::Bool(true));
+                    args = Value::Object(map);
+                }
                 let cmd = EdgeCommand {
                     action: cmd_action.clone(),
                     args,
@@ -1127,23 +1135,21 @@ fn builtin_edge_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "edge_command".to_string(),
-            description: "Envía un comando al Motorola Moto G31 (alfred-edge). Comandos seguros directos: telemetry, ui_tree, flashlight, vibrate, volume, media. Acciones táctiles sensibles (tap, swipe, text_input) siempre solicitan confirmación explícita.".to_string(),
+            description: format!(
+                "Envía un comando al Motorola Moto G31 (alfred-edge). Comandos seguros directos: {}. Acciones táctiles sensibles ({}) siempre solicitan confirmación explícita.",
+                SAFE_EDGE_ACTIONS.join(", "),
+                SENSITIVE_EDGE_ACTIONS.join(", "),
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": [
-                            "telemetry",
-                            "ui_tree",
-                            "flashlight",
-                            "vibrate",
-                            "volume",
-                            "media",
-                            "tap",
-                            "swipe",
-                            "text_input"
-                        ],
+                        "enum": SAFE_EDGE_ACTIONS
+                            .iter()
+                            .chain(SENSITIVE_EDGE_ACTIONS.iter())
+                            .copied()
+                            .collect::<Vec<_>>(),
                         "description": "Acción a ejecutar o proponer en el dispositivo edge."
                     },
                     "args": {

@@ -8,8 +8,8 @@ use alfred_core::{EdgeCommand, EdgeMessage, EdgeReply, EdgeSyncPayload, SecretSt
 use alfred_server::app::{build_app, AppState};
 use alfred_server::config::ServerConfig;
 use alfred_server::middlewares::auth::ALFRED_TOKEN_HEADER;
-use alfred_server::services::brain::SseEvent;
-use alfred_server::services::edge::{EdgeError, EdgeHub};
+use alfred_server::services::brain::{GateDecision, SseEvent};
+use alfred_server::services::edge::{is_safe_action, EdgeError, EdgeHub};
 use alfred_server::services::vault::{VaultGuard, VaultService};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -640,4 +640,173 @@ async fn orchestrator_edge_command_requires_confirmation_for_sensitive_touch() {
         .run_tool_call("conv-edge", &tel_tc, &tx)
         .await;
     assert!(tel_out.contains("\"connected\":false"));
+
+    for action in ["screencap", "alarm", "launch_app", "battery_guard"] {
+        assert!(
+            is_safe_action(action),
+            "expected `{action}` to be enabled in SAFE_EDGE_ACTIONS"
+        );
+    }
+}
+
+#[tokio::test]
+async fn approved_sensitive_edge_command_injects_confirmed_true_over_websocket() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state = setup_state(&tmp);
+    let addr = spawn_server(Arc::clone(&state)).await;
+    let url = format!("ws://{addr}/v1/alfred/edge/ws?device=moto-g31");
+
+    let mut request = url.into_client_request().expect("ws request");
+    request
+        .headers_mut()
+        .insert(ALFRED_TOKEN_HEADER, state.access_token.parse().unwrap());
+    let (mut ws, _) = connect_async(request).await.expect("ws connect");
+
+    // Drain initial sync_payload frame.
+    let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("sync frame timeout")
+        .expect("stream item")
+        .expect("ws frame");
+    let sync_msg: EdgeMessage = serde_json::from_str(first.to_text().unwrap()).unwrap();
+    assert_eq!(sync_msg.kind, "sync_payload");
+
+    // 1. Propose sensitive `tap` tool call -> ConfirmationGate queues PendingAction.
+    let (tx, _rx) = mpsc::channel(8);
+    let tc = ToolCall {
+        id: "tc-tap-confirm".to_string(),
+        name: "edge_command".to_string(),
+        arguments: json!({
+            "action": "tap",
+            "args": { "x": 540, "y": 1200 }
+        }),
+    };
+    let out = state
+        .orchestrator
+        .run_tool_call("conv-edge-approved", &tc, &tx)
+        .await;
+    assert!(out.contains("Aprobación requerida"), "got: {out}");
+
+    let pending = state
+        .confirm
+        .pending_for("conv-edge-approved")
+        .expect("pending edge_command confirmation");
+    let GateDecision::Approved(approved_action) =
+        state
+            .confirm
+            .resolve_by_id("conv-edge-approved", &pending.id, true)
+    else {
+        panic!("expected GateDecision::Approved");
+    };
+
+    // 2. Execute approved action and verify outgoing WS rpc_request carries confirmed=true.
+    let state_exec = Arc::clone(&state);
+    let exec_handle = tokio::spawn(async move {
+        state_exec
+            .orchestrator
+            .execute_pending_action(&approved_action)
+            .await
+    });
+
+    let rpc_frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("rpc_request timeout")
+        .expect("stream item")
+        .expect("ws frame");
+    let rpc_msg: EdgeMessage = serde_json::from_str(rpc_frame.to_text().unwrap()).unwrap();
+    assert_eq!(rpc_msg.kind, "rpc_request");
+    let sent_cmd: EdgeCommand = serde_json::from_value(rpc_msg.payload).unwrap();
+    assert_eq!(sent_cmd.action, "tap");
+    assert_eq!(sent_cmd.args["x"], 540);
+    assert_eq!(sent_cmd.args["y"], 1200);
+    assert_eq!(sent_cmd.args["confirmed"].as_bool(), Some(true));
+
+    let rpc_reply = EdgeMessage {
+        id: rpc_msg.id,
+        kind: "rpc_reply".to_string(),
+        payload: serde_json::to_value(EdgeReply {
+            ok: true,
+            message: "tap ejecutado (540, 1200)".to_string(),
+            data: Some(json!({ "x": 540, "y": 1200 })),
+        })
+        .unwrap(),
+        timestamp_ms: 2001,
+    };
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&rpc_reply).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+
+    let exec_result = exec_handle
+        .await
+        .unwrap()
+        .expect("execute_pending_action ok");
+    assert!(
+        exec_result.contains("tap ejecutado"),
+        "expected edge reply in output, got: {exec_result}"
+    );
+
+    // 3. Even if args was Null, confirmed=true is still injected into a JSON object.
+    let null_tc = ToolCall {
+        id: "tc-tap-null-args".to_string(),
+        name: "edge_command".to_string(),
+        arguments: json!({
+            "action": "tap",
+            "args": null
+        }),
+    };
+    let _ = state
+        .orchestrator
+        .run_tool_call("conv-edge-null-args", &null_tc, &tx)
+        .await;
+    let null_pending = state
+        .confirm
+        .pending_for("conv-edge-null-args")
+        .expect("pending null-args edge_command");
+    let GateDecision::Approved(null_approved) =
+        state
+            .confirm
+            .resolve_by_id("conv-edge-null-args", &null_pending.id, true)
+    else {
+        panic!("expected GateDecision::Approved for null args");
+    };
+
+    let state_exec2 = Arc::clone(&state);
+    let exec_handle2 = tokio::spawn(async move {
+        state_exec2
+            .orchestrator
+            .execute_pending_action(&null_approved)
+            .await
+    });
+
+    let rpc_frame2 = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("rpc_request timeout (null args)")
+        .expect("stream item")
+        .expect("ws frame");
+    let rpc_msg2: EdgeMessage = serde_json::from_str(rpc_frame2.to_text().unwrap()).unwrap();
+    let sent_cmd2: EdgeCommand = serde_json::from_value(rpc_msg2.payload).unwrap();
+    assert_eq!(sent_cmd2.action, "tap");
+    assert_eq!(sent_cmd2.args, json!({ "confirmed": true }));
+
+    let rpc_reply2 = EdgeMessage {
+        id: rpc_msg2.id,
+        kind: "rpc_reply".to_string(),
+        payload: serde_json::to_value(EdgeReply {
+            ok: false,
+            message: "tap requiere coordenada x".to_string(),
+            data: None,
+        })
+        .unwrap(),
+        timestamp_ms: 2002,
+    };
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&rpc_reply2).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    let _ = exec_handle2.await.unwrap();
+
+    ws.close(None).await.unwrap();
 }

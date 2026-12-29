@@ -679,7 +679,9 @@ fn synthesize_kokoro_blocking(
             ])
             .map_err(|e| TtsError::Inference(format!("Kokoro inference run failed: {e}")))?;
 
-        let (_, audio) = outputs["audio"]
+        let (_, audio) = outputs
+            .get("audio")
+            .ok_or_else(|| TtsError::Inference("missing audio output tensor".to_string()))?
             .try_extract_tensor::<f32>()
             .map_err(|e| TtsError::Inference(format!("failed to extract audio tensor: {e}")))?;
 
@@ -743,7 +745,7 @@ fn phonemize_with_espeak_cli(text: &str, voice_candidates: &[&str]) -> Result<St
     let mut last_err = String::from("no espeak-ng voice candidate tried");
     for &voice in voice_candidates {
         let output = match Command::new("espeak-ng")
-            .args(["-q", "--ipa", "-v", voice, text])
+            .args(["-q", "--ipa", "-v", voice, "--", text])
             .output()
         {
             Ok(out) => out,
@@ -779,7 +781,7 @@ mod espeak_so {
     use libc::{c_char, c_int, c_void, dlopen, dlsym, RTLD_LAZY};
 
     const AUDIO_OUTPUT_SYNCHRONOUS: c_int = 2;
-    const ESPEAK_INIT_DONT_EXIT: c_int = 1;
+    const ESPEAK_INIT_DONT_EXIT: c_int = 0x8000;
     const ESPEAK_CHARS_UTF8: c_int = 1;
     const ESPEAK_PHONEMES_IPA: c_int = 2;
 

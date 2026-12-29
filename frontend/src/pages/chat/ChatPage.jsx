@@ -4,7 +4,10 @@ import { resolveStageState } from '../../components/ui/alfred-stage-state.js';
 import ConfirmCard from '../../components/ui/ConfirmCard.jsx';
 import {
   ChevronDownIcon,
+  ChevronUpIcon,
+  MaximizeIcon,
   MicIcon,
+  MinimizeIcon,
   PlusIcon,
   SendIcon,
   StopIcon,
@@ -87,6 +90,7 @@ export default function ChatPage() {
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState(false);
   const [openMenu, setOpenMenu] = useState(null); // 'plus' | 'voice' | null
+  const [sheetMode, setSheetMode] = useState('default'); // 'default' | 'minimized' | 'expanded'
 
   const abortRef = useRef(null);
   const scrollRef = useRef(null);
@@ -170,6 +174,12 @@ export default function ChatPage() {
   }, []);
 
   useEffect(() => {
+    if (pendingConfirm) {
+      setSheetMode((mode) => (mode === 'minimized' ? 'default' : mode));
+    }
+  }, [pendingConfirm]);
+
+  useEffect(() => {
     if (!nearBottomRef.current) return;
     bottomRef.current?.scrollIntoView?.({
       behavior: prefersReducedMotion() ? 'auto' : 'smooth',
@@ -187,6 +197,7 @@ export default function ChatPage() {
       setError('');
       setToolStatus('');
       setInput('');
+      setSheetMode((mode) => (mode === 'minimized' ? 'default' : mode));
       nearBottomRef.current = true;
 
       const userId = `u-${Date.now()}`;
@@ -367,6 +378,20 @@ export default function ChatPage() {
     vadStatus: vad.status,
   });
 
+  const isSheetMinimized = isMobileLayout && sheetMode === 'minimized';
+
+  const handleToggleMinimize = () => {
+    setSheetMode((mode) => (mode === 'minimized' ? 'default' : 'minimized'));
+  };
+
+  const handleToggleExpand = () => {
+    setSheetMode((mode) => (mode === 'expanded' ? 'default' : 'expanded'));
+  };
+
+  const handleCycleSheet = () => {
+    setSheetMode((mode) => (mode === 'default' ? 'expanded' : 'default'));
+  };
+
   return (
     <section className="chat-page" aria-label="Conversación con Alfred">
       <header className="chat-header">
@@ -408,10 +433,19 @@ export default function ChatPage() {
               state={stageState}
               getSpeechLevel={tts.getSpeechLevel}
               layout={isMobileLayout ? 'mobile' : 'desktop'}
+              sheetMode={sheetMode}
             />
           </Suspense>
         </Stage3DErrorBoundary>
-        <div className="chat-card">
+        <div className="chat-card" data-sheet-mode={sheetMode}>
+          <button
+            type="button"
+            className="chat-sheet-handle"
+            aria-label={sheetMode === 'minimized' ? 'Restaurar panel de chat' : 'Alternar altura del panel de chat'}
+            onClick={handleCycleSheet}
+          >
+            <span className="chat-sheet-grabber" aria-hidden="true" />
+          </button>
           <div className="chat-card-header">
             <div className="chat-card-brand">
               <span
@@ -425,9 +459,45 @@ export default function ChatPage() {
                 {voiceBadgeText}
               </span>
             )}
+            <div className="chat-sheet-controls">
+              <button
+                type="button"
+                className={`chat-sheet-btn${sheetMode === 'minimized' ? ' active' : ''}`}
+                aria-label="Minimizar chat (manos libres)"
+                aria-pressed={sheetMode === 'minimized'}
+                title={sheetMode === 'minimized' ? 'Restaurar chat' : 'Minimizar chat (manos libres)'}
+                onClick={handleToggleMinimize}
+              >
+                {sheetMode === 'minimized' ? (
+                  <ChevronUpIcon size={16} />
+                ) : (
+                  <ChevronDownIcon size={16} />
+                )}
+              </button>
+              <button
+                type="button"
+                className={`chat-sheet-btn${sheetMode === 'expanded' ? ' active' : ''}`}
+                aria-label="Expandir chat (lectura larga)"
+                aria-pressed={sheetMode === 'expanded'}
+                title={sheetMode === 'expanded' ? 'Restaurar altura' : 'Expandir chat (lectura larga)'}
+                onClick={handleToggleExpand}
+              >
+                {sheetMode === 'expanded' ? (
+                  <MinimizeIcon size={15} />
+                ) : (
+                  <MaximizeIcon size={15} />
+                )}
+              </button>
+            </div>
           </div>
 
-          <div className="chat-scroll" ref={scrollRef} onScroll={handleScroll}>
+          <div
+            className="chat-scroll"
+            ref={scrollRef}
+            onScroll={handleScroll}
+            hidden={isSheetMinimized}
+            data-collapsed={isSheetMinimized ? 'true' : 'false'}
+          >
             <div className="chat-inner">
               {onboardingPending && (
                 <div className="banner banner-brass" role="status">

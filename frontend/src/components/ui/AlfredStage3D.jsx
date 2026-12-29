@@ -385,13 +385,14 @@ function collectRigHandles(modelRoot) {
   };
 }
 
-function computeCameraLayout(camera, width, height, isMobile) {
+function computeCameraLayout(camera, width, height, isMobile, sheetMode = 'default') {
   const safeW = Math.max(1, width);
   const safeH = Math.max(1, height);
   const aspect = safeW / safeH;
   const tanHalf = Math.tan(((CAMERA_FOV_DEG * Math.PI) / 180) / 2);
 
-  const heightFrac = isMobile ? 0.45 : 0.56;
+  const mobileMinimized = isMobile && sheetMode === 'minimized';
+  const heightFrac = isMobile ? (mobileMinimized ? 0.62 : 0.44) : 0.56;
   const visibleH = ALFRED_HEIGHT / heightFrac;
   const dist = visibleH / (2 * tanHalf);
   const visibleW = visibleH * aspect;
@@ -402,7 +403,7 @@ function computeCameraLayout(camera, width, height, isMobile) {
       ? 0.635
       : Math.min(0.75, 0.635 + (980 - safeW) * 0.00045);
 
-  const feetScreenY = isMobile ? 0.57 : 0.875;
+  const feetScreenY = isMobile ? (mobileMinimized ? 0.74 : 0.5) : 0.875;
   const midScreenY = feetScreenY - heightFrac / 2;
 
   const camX = -(screenX - 0.5) * visibleW;
@@ -424,6 +425,7 @@ export default function AlfredStage3D({
   state = 'idle',
   getSpeechLevel,
   layout = 'desktop',
+  sheetMode = 'default',
   modelUrl = DEFAULT_MODEL_URL,
 }) {
   const containerRef = useRef(null);
@@ -432,6 +434,7 @@ export default function AlfredStage3D({
   const stateRef = useRef(state);
   const speechLevelRef = useRef(getSpeechLevel);
   const layoutRef = useRef(layout);
+  const sheetModeRef = useRef(sheetMode);
   const triggerRenderRef = useRef(null);
 
   useEffect(() => {
@@ -447,6 +450,11 @@ export default function AlfredStage3D({
     layoutRef.current = layout;
     triggerRenderRef.current?.('resize');
   }, [layout]);
+
+  useEffect(() => {
+    sheetModeRef.current = sheetMode;
+    triggerRenderRef.current?.('resize');
+  }, [sheetMode]);
 
   useEffect(() => {
     if (!webglAvailable) return undefined;
@@ -538,7 +546,7 @@ export default function AlfredStage3D({
       const dpr = Math.min(window.devicePixelRatio || 1, mobile ? 1.5 : 2);
       renderer.setPixelRatio(dpr);
       renderer.setSize(width, height, false);
-      screenAnchor = computeCameraLayout(camera, width, height, mobile);
+      screenAnchor = computeCameraLayout(camera, width, height, mobile, sheetModeRef.current);
     };
 
     const applyPose = (dt, instant = false) => {

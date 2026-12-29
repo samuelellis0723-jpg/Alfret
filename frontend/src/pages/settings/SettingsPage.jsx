@@ -381,7 +381,11 @@ export default function SettingsPage() {
             </span>
           </div>
           <div className="kv-row">
-            <span className="field-label">Kokoro-82M (local offline)</span>
+            <span className="field-label">
+              {tts?.engine === 'piper-vits'
+                ? 'Piper VITS (local rápido)'
+                : 'Kokoro-82M (local offline)'}
+            </span>
             <span className={`state-tag ${tts?.ready ? 'ok' : 'warn'}`}>
               {tts?.ready ? 'Listo' : 'No listo'}
               {Array.isArray(tts?.voices_installed)

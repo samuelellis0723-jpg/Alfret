@@ -18,6 +18,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig::from_env();
     let bind_addr = config.bind_addr.clone();
     let state = Arc::new(AppState::new(config)?);
+    let tts_warmup = state.voice.tts.clone();
+    tokio::spawn(async move {
+        tts_warmup.warm_up().await;
+    });
     let app = build_app(state);
 
     let listener = TcpListener::bind(&bind_addr).await?;

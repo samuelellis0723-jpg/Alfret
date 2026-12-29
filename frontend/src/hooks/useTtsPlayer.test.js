@@ -6,7 +6,7 @@ vi.mock('../services/alfred-service.js', () => ({
 }));
 
 import { speakText } from '../services/alfred-service.js';
-import useTtsPlayer from './useTtsPlayer.js';
+import useTtsPlayer, { splitIntoSentences } from './useTtsPlayer.js';
 
 describe('useTtsPlayer', () => {
   const originalAudioContext = window.AudioContext;
@@ -295,5 +295,96 @@ describe('useTtsPlayer', () => {
     expect(mockAudioInstances[0].pause).toHaveBeenCalled();
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:alfred-1');
     expect(ctx.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('splitIntoSentences divide oraciones completas y conserva el resto parcial sin romper decimales', () => {
+    const { sentences, remainder } = splitIntoSentences(
+      'Hola señor. La versión 1.5 está lista! ¿Desea continuar? Sí, por favor'
+    );
+    expect(sentences).toEqual([
+      'Hola señor.',
+      'La versión 1.5 está lista!',
+      '¿Desea continuar?',
+    ]);
+    expect(remainder).toBe('Sí, por favor');
+  });
+
+  it('enqueue reproduce en orden y pre-descarga la siguiente oración en paralelo; stop() aborta pendientes', async () => {
+    let resolveFirst;
+    let resolveSecond;
+    const signals = [];
+    speakText
+      .mockImplementationOnce(({ signal }) => {
+        signals.push(signal);
+        return new Promise((res) => {
+          resolveFirst = res;
+        });
+      })
+      .mockImplementationOnce(({ signal }) => {
+        signals.push(signal);
+        return new Promise((res) => {
+          resolveSecond = res;
+        });
+      });
+
+    const { result } = renderHook(() => useTtsPlayer());
+
+    act(() => {
+      result.current.enqueue('Primera oración.');
+      result.current.enqueue('Segunda oración.');
+    });
+
+    // Ambas peticiones se lanzan (prefetch de la 2ª mientras la 1ª se prepara/reproduce)
+    expect(speakText).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveFirst(new Blob(['wav1'], { type: 'audio/wav' }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mockAudioInstances[0].src).toBe('blob:alfred-1');
+    expect(mockAudioInstances[0].play).toHaveBeenCalledTimes(1);
+    expect(result.current.isSpeaking).toBe(true);
+
+    // Resuelve la 2ª mientras la 1ª sigue sonando: aún no debe pisar audio.src
+    await act(async () => {
+      resolveSecond(new Blob(['wav2'], { type: 'audio/wav' }));
+      await Promise.resolve();
+    });
+    expect(mockAudioInstances[0].src).toBe('blob:alfred-1');
+
+    // Al terminar la 1ª oración, pasa automáticamente a la 2ª ya pre-descargada
+    await act(async () => {
+      mockAudioInstances[0].onended();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockAudioInstances[0].src).toBe('blob:alfred-2');
+    expect(mockAudioInstances[0].play).toHaveBeenCalledTimes(2);
+    expect(result.current.isSpeaking).toBe(true);
+
+    // Al terminar la 2ª, se apaga isSpeaking
+    act(() => {
+      mockAudioInstances[0].onended();
+    });
+    expect(result.current.isSpeaking).toBe(false);
+
+    // Probar que stop() aborta prefetches pendientes en cola
+    speakText.mockImplementation(({ signal }) => {
+      signals.push(signal);
+      return new Promise(() => {});
+    });
+    act(() => {
+      result.current.enqueue('Tercera.');
+      result.current.enqueue('Cuarta.');
+    });
+    expect(signals.length).toBeGreaterThanOrEqual(4);
+    act(() => {
+      result.current.stop();
+    });
+    expect(signals[2].aborted).toBe(true);
+    expect(signals[3].aborted).toBe(true);
+    expect(result.current.isSpeaking).toBe(false);
   });
 });

@@ -16,7 +16,7 @@ import {
 import { useAlfred } from '../../context/AlfredContext.jsx';
 import useHandsFreeVad from '../../hooks/useHandsFreeVad.js';
 import useSkydive from '../../hooks/useSkydive.js';
-import useTtsPlayer from '../../hooks/useTtsPlayer.js';
+import useTtsPlayer, { splitIntoSentences } from '../../hooks/useTtsPlayer.js';
 import useWakeLock from '../../hooks/useWakeLock.js';
 import {
   confirmAction,
@@ -213,6 +213,7 @@ export default function ChatPage() {
       const userId = `u-${Date.now()}`;
       const assistantId = `a-${Date.now()}`;
       let fullReply = '';
+      let spokenCursor = 0;
 
       setMessages((prev) => [
         ...prev,
@@ -243,6 +244,16 @@ export default function ChatPage() {
                     m.id === assistantId ? { ...m, content: fullReply } : m
                   )
                 );
+                if (autoSpeakRef.current && typeof tts.enqueue === 'function') {
+                  const pending = fullReply.slice(spokenCursor);
+                  const { sentences, remainder } = splitIntoSentences(pending);
+                  if (sentences.length > 0) {
+                    for (const sentence of sentences) {
+                      tts.enqueue(sentence);
+                    }
+                    spokenCursor = fullReply.length - remainder.length;
+                  }
+                }
               }
             } else if (type === 'tool') {
               if (data?.status === 'running') {
@@ -259,7 +270,14 @@ export default function ChatPage() {
         });
 
         if (autoSpeakRef.current && fullReply.trim()) {
-          tts.speak(fullReply);
+          if (typeof tts.enqueue === 'function') {
+            const tail = fullReply.slice(spokenCursor).trim();
+            if (tail) {
+              tts.enqueue(tail);
+            }
+          } else {
+            tts.speak(fullReply);
+          }
         }
       } catch (err) {
         if (err?.name !== 'AbortError') {

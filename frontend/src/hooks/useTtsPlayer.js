@@ -14,6 +14,30 @@ function clamp01(value) {
   return Math.min(1, Math.max(0, value));
 }
 
+export function splitIntoSentences(text) {
+  const input = String(text || '');
+  if (!input.trim()) {
+    return { sentences: [], remainder: '' };
+  }
+
+  const sentences = [];
+  const boundaryRe = /(?:[.!?;]+(?=\s)|\r?\n+)/g;
+  let lastIndex = 0;
+  let match;
+
+  while ((match = boundaryRe.exec(input)) !== null) {
+    const endIdx = match.index + match[0].length;
+    const chunk = input.slice(lastIndex, endIdx).trim();
+    if (chunk) {
+      sentences.push(chunk);
+    }
+    lastIndex = endIdx;
+  }
+
+  const remainder = input.slice(lastIndex).trimStart();
+  return { sentences, remainder };
+}
+
 function computeSyntheticSpeechLevel() {
   const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const t = nowMs / 1000;
@@ -39,8 +63,17 @@ export default function useTtsPlayer() {
   const isSpeakingRef = useRef(false);
   const syntheticActiveRef = useRef(false);
   const smoothedLevelRef = useRef(0);
+  const queueRef = useRef([]);
+  const activeRef = useRef(false);
+  const playGenRef = useRef(0);
 
   const resetActivePlayback = useCallback(() => {
+    playGenRef.current += 1;
+    for (const item of queueRef.current) {
+      item.controller.abort();
+    }
+    queueRef.current = [];
+    activeRef.current = false;
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
@@ -137,23 +170,49 @@ export default function useTtsPlayer() {
     return audioRef.current;
   }, []);
 
-  const speak = useCallback(
-    async (text, voice) => {
-      const clean = String(text || '').trim();
-      if (!clean) return;
+  const playNext = useCallback(
+    async (gen) => {
+      if (gen !== playGenRef.current) return;
 
-      stop();
-      setError('');
-      const controller = new AbortController();
-      abortRef.current = controller;
+      if (queueRef.current.length === 0) {
+        activeRef.current = false;
+        if (urlRef.current) {
+          URL.revokeObjectURL(urlRef.current);
+          urlRef.current = '';
+        }
+        isSpeakingRef.current = false;
+        syntheticActiveRef.current = false;
+        smoothedLevelRef.current = 0;
+        setIsSpeaking(false);
+        return;
+      }
+
+      activeRef.current = true;
+      const item = queueRef.current.shift();
+      abortRef.current = item.controller;
 
       try {
-        const blob = await speakText({ text: clean, voice, signal: controller.signal });
-        if (controller.signal.aborted) return;
+        const res = await item.promise;
+        if (abortRef.current === item.controller) {
+          abortRef.current = null;
+        }
+        if (gen !== playGenRef.current || item.controller.signal.aborted) {
+          return;
+        }
+        if (!res.ok) {
+          throw res.err;
+        }
+        const blob = res.blob;
 
         const audio = await ensureAudioPipeline();
-        if (controller.signal.aborted) return;
+        if (gen !== playGenRef.current || item.controller.signal.aborted) {
+          return;
+        }
 
+        if (urlRef.current) {
+          URL.revokeObjectURL(urlRef.current);
+          urlRef.current = '';
+        }
         const objectUrl = URL.createObjectURL(blob);
         urlRef.current = objectUrl;
         audio.src = objectUrl;
@@ -162,11 +221,16 @@ export default function useTtsPlayer() {
         }
 
         audio.onended = () => {
-          stop();
+          if (gen === playGenRef.current) {
+            void playNext(gen);
+          }
         };
         audio.onerror = () => {
-          stop();
-          fallbackSpeak(clean);
+          if (gen === playGenRef.current) {
+            resetActivePlayback();
+            setError('Usando síntesis local del navegador.');
+            fallbackSpeak(item.text);
+          }
         };
 
         isSpeakingRef.current = true;
@@ -174,17 +238,64 @@ export default function useTtsPlayer() {
         setIsSpeaking(true);
         await audio.play();
       } catch (err) {
-        if (err?.name === 'AbortError' || controller.signal.aborted) return;
-        resetActivePlayback();
-        setError('Usando síntesis local del navegador.');
-        fallbackSpeak(clean);
-      } finally {
-        if (abortRef.current === controller) {
+        if (abortRef.current === item.controller) {
           abortRef.current = null;
         }
+        if (
+          err?.name === 'AbortError' ||
+          item.controller.signal.aborted ||
+          gen !== playGenRef.current
+        ) {
+          return;
+        }
+        resetActivePlayback();
+        setError('Usando síntesis local del navegador.');
+        fallbackSpeak(item.text);
       }
     },
-    [ensureAudioPipeline, fallbackSpeak, resetActivePlayback, stop]
+    [ensureAudioPipeline, fallbackSpeak, resetActivePlayback]
+  );
+
+  const enqueue = useCallback(
+    (text, voice) => {
+      const clean = String(text || '').trim();
+      if (!clean) return Promise.resolve();
+
+      setError('');
+      const controller = new AbortController();
+      const promise = speakText({ text: clean, voice, signal: controller.signal }).then(
+        (blob) => ({ ok: true, blob }),
+        (err) => ({ ok: false, err })
+      );
+      queueRef.current.push({ text: clean, controller, promise });
+      if (!activeRef.current) {
+        return playNext(playGenRef.current);
+      }
+      return Promise.resolve();
+    },
+    [playNext]
+  );
+
+  const speak = useCallback(
+    async (text, voice) => {
+      const clean = String(text || '').trim();
+      if (!clean) return;
+
+      stop();
+      setError('');
+      const { sentences, remainder } = splitIntoSentences(clean);
+      const parts = [...sentences, ...(remainder.trim() ? [remainder.trim()] : [])];
+      if (parts.length <= 1) {
+        await enqueue(clean, voice);
+        return;
+      }
+      const firstPromise = enqueue(parts[0], voice);
+      for (let i = 1; i < parts.length; i += 1) {
+        enqueue(parts[i], voice);
+      }
+      await firstPromise;
+    },
+    [enqueue, stop]
   );
 
   const getSpeechLevel = useCallback(() => {
@@ -266,5 +377,5 @@ export default function useTtsPlayer() {
     };
   }, [resetActivePlayback]);
 
-  return { speak, stop, isSpeaking, error, clearError, getSpeechLevel };
+  return { speak, enqueue, stop, isSpeaking, error, clearError, getSpeechLevel };
 }

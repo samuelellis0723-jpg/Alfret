@@ -28,6 +28,15 @@ pub const VOICE_EN: &str = "bm_george";
 /// Output sample rate emitted by Kokoro-82M v1.0.
 pub const KOKORO_SAMPLE_RATE: u32 = 24_000;
 
+/// Default Spanish Piper VITS voice (fast local offline).
+pub const PIPER_VOICE_ES: &str = "es_MX-ald-medium";
+
+/// Default British English Piper VITS voice (fast local offline).
+pub const PIPER_VOICE_EN: &str = "en_GB-alan-medium";
+
+/// Output sample rate emitted by medium Piper VITS voices.
+pub const PIPER_SAMPLE_RATE: u32 = 22_050;
+
 /// Maximum text length (in Unicode scalar values) eligible for NVMe WAV caching.
 pub const MAX_CACHEABLE_CHARS: usize = 240;
 
@@ -40,11 +49,15 @@ const MAX_STYLE_ROWS: usize = MAX_PHONEME_TOKENS;
 const EXPECTED_VOICE_BYTES: usize = MAX_STYLE_ROWS * STYLE_DIM * std::mem::size_of::<f32>();
 const INTER_CHUNK_SILENCE_SAMPLES: usize = (KOKORO_SAMPLE_RATE as usize) * 180 / 1000;
 const MAX_VOICE_NAME_LEN: usize = 64;
+const ONNX_INTRA_THREADS: usize = 4;
+const ONNX_INTER_THREADS: usize = 1;
 
 const KOKORO_ENGINE_NAME: &str = "kokoro-82m-int8";
 const KOKORO_DIR_NAME: &str = "kokoro";
 const KOKORO_MODEL_FILE: &str = "kokoro-v1.0.int8.onnx";
 const KOKORO_VOICES_DIR: &str = "voices";
+const PIPER_ENGINE_NAME: &str = "piper-vits";
+const PIPER_DIR_NAME: &str = "piper";
 
 const ES_STOPWORDS: &[&str] = &[
     "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del", "en", "y", "o", "que",
@@ -96,36 +109,135 @@ pub enum TtsError {
 
 type VoiceCache = Arc<Mutex<HashMap<String, Arc<Vec<f32>>>>>;
 
-/// Local 100% offline Rust TTS engine powered by Kokoro-82M int8 ONNX + espeak-ng.
+#[derive(Debug, Clone, Deserialize)]
+struct PiperAudioConfig {
+    sample_rate: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct PiperEspeakConfig {
+    #[serde(default)]
+    voice: String,
+}
+
+fn default_noise_scale() -> f32 {
+    0.667
+}
+
+fn default_length_scale() -> f32 {
+    1.0
+}
+
+fn default_noise_w() -> f32 {
+    0.8
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PiperInferenceConfig {
+    #[serde(default = "default_noise_scale")]
+    noise_scale: f32,
+    #[serde(default = "default_length_scale")]
+    length_scale: f32,
+    #[serde(default = "default_noise_w")]
+    noise_w: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PiperConfig {
+    audio: PiperAudioConfig,
+    #[serde(default)]
+    espeak: PiperEspeakConfig,
+    inference: PiperInferenceConfig,
+    phoneme_id_map: HashMap<String, Vec<i64>>,
+}
+
+struct PiperVoiceState {
+    session: Session,
+    config: PiperConfig,
+}
+
+type PiperCache = Arc<Mutex<HashMap<String, Arc<Mutex<PiperVoiceState>>>>>;
+
+fn use_kokoro_env() -> bool {
+    std::env::var("ALFRED_TTS_ENGINE")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("kokoro"))
+}
+
+/// Local 100% offline Rust TTS engine powered by Piper VITS ONNX (fast default)
+/// with Kokoro-82M int8 ONNX fallback + espeak-ng.
 #[derive(Clone)]
 pub struct TtsEngine {
     kokoro_dir: PathBuf,
     model_path: PathBuf,
     voices_dir: PathBuf,
+    piper_dir: PathBuf,
     cache_dir: PathBuf,
     session: Arc<Mutex<Option<Session>>>,
     voices_cache: VoiceCache,
+    piper_sessions: PiperCache,
 }
 
 impl TtsEngine {
-    /// Creates a new [`TtsEngine`] resolving Kokoro models beneath `models_dir/kokoro`
+    /// Creates a new [`TtsEngine`] resolving Piper/Kokoro models beneath `models_dir`
     /// and storing short-phrase WAV cache entries in `cache_dir`.
     pub fn new(models_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
-        let kokoro_dir = models_dir.into().join(KOKORO_DIR_NAME);
+        let base_models = models_dir.into();
+        let kokoro_dir = base_models.join(KOKORO_DIR_NAME);
         let model_path = kokoro_dir.join(KOKORO_MODEL_FILE);
         let voices_dir = kokoro_dir.join(KOKORO_VOICES_DIR);
+        let piper_dir = base_models.join(PIPER_DIR_NAME);
         Self {
             kokoro_dir,
             model_path,
             voices_dir,
+            piper_dir,
             cache_dir: cache_dir.into(),
             session: Arc::new(Mutex::new(None)),
             voices_cache: Arc::new(Mutex::new(HashMap::new())),
+            piper_sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Reports the expected paths and installation state of Kokoro-82M and its voices.
+    fn piper_voice_files_exist(&self, voice: &str) -> bool {
+        self.piper_dir.join(format!("{voice}.onnx")).is_file()
+            && self.piper_dir.join(format!("{voice}.onnx.json")).is_file()
+    }
+
+    fn piper_available(&self) -> bool {
+        !use_kokoro_env()
+            && self.piper_voice_files_exist(PIPER_VOICE_ES)
+            && self.piper_voice_files_exist(PIPER_VOICE_EN)
+    }
+
+    /// Reports the expected paths and installation state of the active local TTS engine.
     pub fn status(&self) -> TtsStatus {
+        if self.piper_available() {
+            let mut voices_installed = Vec::new();
+            if let Ok(entries) = fs::read_dir(&self.piper_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("onnx") {
+                        continue;
+                    }
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if self.piper_voice_files_exist(stem) {
+                            voices_installed.push(stem.to_string());
+                        }
+                    }
+                }
+            }
+            voices_installed.sort();
+            return TtsStatus {
+                engine: PIPER_ENGINE_NAME.to_string(),
+                kokoro_dir: self.kokoro_dir.clone(),
+                model_path: self.piper_dir.join(format!("{PIPER_VOICE_ES}.onnx")),
+                model_installed: true,
+                voices_installed,
+                ready: true,
+            };
+        }
+
         let model_installed = self.model_path.is_file();
         let mut voices_installed = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.voices_dir) {
@@ -205,10 +317,35 @@ impl TtsEngine {
         }
 
         if en_score > es_score {
-            VOICE_EN.to_string()
+            if self.piper_available() {
+                PIPER_VOICE_EN.to_string()
+            } else {
+                VOICE_EN.to_string()
+            }
+        } else if self.piper_available() {
+            PIPER_VOICE_ES.to_string()
         } else {
             VOICE_ES.to_string()
         }
+    }
+
+    /// Pre-loads Piper VITS ONNX sessions and warms up `libespeak-ng` at server startup.
+    pub async fn warm_up(&self) {
+        if !self.piper_available() {
+            return;
+        }
+        let piper_dir = self.piper_dir.clone();
+        let piper_sessions = Arc::clone(&self.piper_sessions);
+        let _ = tokio::task::spawn_blocking(move || {
+            for voice in [PIPER_VOICE_ES, PIPER_VOICE_EN] {
+                if let Err(err) = load_piper_voice_slot(voice, &piper_dir, &piper_sessions) {
+                    tracing::warn!("Piper TTS warmup failed for `{voice}`: {err}");
+                }
+            }
+            let _ = phonemize_with_espeak("Listo.", &["es-419", "es"]);
+            tracing::info!("Piper VITS TTS sessions warmed up (es + en)");
+        })
+        .await;
     }
 
     /// Deterministic SHA-256 hex cache key derived from `(voice, text)`.
@@ -256,34 +393,45 @@ impl TtsEngine {
             }
         }
 
-        if !self.model_path.is_file() {
-            return Err(TtsError::ModelNotInstalled {
-                path: self.model_path.clone(),
-            });
-        }
+        let wav_bytes = if self.piper_voice_files_exist(&voice) {
+            let piper_dir = self.piper_dir.clone();
+            let piper_sessions = Arc::clone(&self.piper_sessions);
+            let voice_for_task = voice.clone();
+            tokio::task::spawn_blocking(move || {
+                synthesize_piper_blocking(&cleaned, &voice_for_task, &piper_dir, &piper_sessions)
+            })
+            .await
+            .map_err(|e| TtsError::TaskJoin(e.to_string()))??
+        } else {
+            if !self.model_path.is_file() {
+                return Err(TtsError::ModelNotInstalled {
+                    path: self.model_path.clone(),
+                });
+            }
 
-        let voice_path = self.voices_dir.join(format!("{voice}.bin"));
-        if !voice_path.is_file() {
-            return Err(TtsError::ModelNotInstalled { path: voice_path });
-        }
+            let voice_path = self.voices_dir.join(format!("{voice}.bin"));
+            if !voice_path.is_file() {
+                return Err(TtsError::ModelNotInstalled { path: voice_path });
+            }
 
-        let model_path = self.model_path.clone();
-        let session_slot = Arc::clone(&self.session);
-        let voices_cache = Arc::clone(&self.voices_cache);
-        let voice_for_task = voice.clone();
+            let model_path = self.model_path.clone();
+            let session_slot = Arc::clone(&self.session);
+            let voices_cache = Arc::clone(&self.voices_cache);
+            let voice_for_task = voice.clone();
 
-        let wav_bytes = tokio::task::spawn_blocking(move || {
-            synthesize_kokoro_blocking(
-                &cleaned,
-                &voice_for_task,
-                &model_path,
-                &voice_path,
-                &session_slot,
-                &voices_cache,
-            )
-        })
-        .await
-        .map_err(|e| TtsError::TaskJoin(e.to_string()))??;
+            tokio::task::spawn_blocking(move || {
+                synthesize_kokoro_blocking(
+                    &cleaned,
+                    &voice_for_task,
+                    &model_path,
+                    &voice_path,
+                    &session_slot,
+                    &voices_cache,
+                )
+            })
+            .await
+            .map_err(|e| TtsError::TaskJoin(e.to_string()))??
+        };
 
         if cacheable {
             write_cache_atomic(&path, &wav_bytes)?;
@@ -616,6 +764,199 @@ fn extract_clause_punctuation(consumed_span: &str) -> Option<char> {
         .find(|c| matches!(c, ',' | '.' | '!' | '?' | ';' | ':' | '\u{2014}' | '\u{2026}'))
 }
 
+fn build_ort_session(model_path: &Path, label: &str) -> Result<Session, TtsError> {
+    Session::builder()
+        .map_err(|e| TtsError::Inference(format!("ORT session builder failed: {e}")))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| TtsError::Inference(format!("ORT optimization config failed: {e}")))?
+        .with_intra_threads(ONNX_INTRA_THREADS)
+        .map_err(|e| TtsError::Inference(format!("ORT intra_threads config failed: {e}")))?
+        .with_inter_threads(ONNX_INTER_THREADS)
+        .map_err(|e| TtsError::Inference(format!("ORT inter_threads config failed: {e}")))?
+        .commit_from_file(model_path)
+        .map_err(|e| TtsError::Inference(format!("failed to load {label} ONNX model: {e}")))
+}
+
+/// Converts an IPA string into Piper VITS token IDs using `phoneme_id_map`:
+/// `BOS (^), pad (_), phoneme_0, pad (_), ..., EOS ($)`.
+pub fn tokenize_piper_ipa(ipa: &str, phoneme_id_map: &HashMap<String, Vec<i64>>) -> Vec<i64> {
+    let bos = phoneme_id_map
+        .get("^")
+        .cloned()
+        .unwrap_or_else(|| vec![1]);
+    let pad = phoneme_id_map
+        .get("_")
+        .cloned()
+        .unwrap_or_else(|| vec![0]);
+    let eos = phoneme_id_map
+        .get("$")
+        .cloned()
+        .unwrap_or_else(|| vec![2]);
+
+    let mut multi_keys: Vec<&String> = phoneme_id_map
+        .keys()
+        .filter(|k| k.chars().count() > 1)
+        .collect();
+    multi_keys.sort_by_key(|b| std::cmp::Reverse(b.chars().count()));
+
+    let mut ids = Vec::with_capacity(ipa.len() * 2 + 4);
+    ids.extend_from_slice(&bos);
+    ids.extend_from_slice(&pad);
+
+    let mut idx = 0usize;
+    while idx < ipa.len() {
+        let rest = &ipa[idx..];
+        let mut matched: Option<(usize, &[i64])> = None;
+        for key in &multi_keys {
+            if rest.starts_with(key.as_str()) {
+                if let Some(val) = phoneme_id_map.get(*key) {
+                    matched = Some((key.len(), val.as_slice()));
+                    break;
+                }
+            }
+        }
+        if let Some((byte_len, vals)) = matched {
+            ids.extend_from_slice(vals);
+            ids.extend_from_slice(&pad);
+            idx += byte_len;
+            continue;
+        }
+
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let char_len = ch.len_utf8();
+        let mut buf = [0u8; 4];
+        let key_str = ch.encode_utf8(&mut buf);
+        let mapped = phoneme_id_map.get(key_str).or_else(|| {
+            if ch == 'g' {
+                phoneme_id_map.get("\u{0261}")
+            } else {
+                None
+            }
+        });
+        if let Some(vals) = mapped {
+            ids.extend_from_slice(vals);
+            ids.extend_from_slice(&pad);
+        }
+        idx += char_len;
+    }
+
+    ids.extend_from_slice(&eos);
+    ids
+}
+
+fn espeak_voices_for_piper<'a>(config_voice: &'a str, voice: &str) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(3);
+    if !config_voice.trim().is_empty() {
+        out.push(config_voice.trim());
+    }
+    if voice.starts_with("es") {
+        if !out.contains(&"es-419") {
+            out.push("es-419");
+        }
+        if !out.contains(&"es") {
+            out.push("es");
+        }
+    } else {
+        if !out.contains(&"gmw/en") {
+            out.push("gmw/en");
+        }
+        if !out.contains(&"en") {
+            out.push("en");
+        }
+    }
+    out
+}
+
+fn load_piper_voice_slot(
+    voice: &str,
+    piper_dir: &Path,
+    piper_sessions: &PiperCache,
+) -> Result<Arc<Mutex<PiperVoiceState>>, TtsError> {
+    {
+        let cache = piper_sessions
+            .lock()
+            .map_err(|_| TtsError::Inference("Piper sessions mutex poisoned".to_string()))?;
+        if let Some(slot) = cache.get(voice) {
+            return Ok(Arc::clone(slot));
+        }
+    }
+
+    let model_path = piper_dir.join(format!("{voice}.onnx"));
+    let cfg_path = piper_dir.join(format!("{voice}.onnx.json"));
+    if !model_path.is_file() {
+        return Err(TtsError::ModelNotInstalled { path: model_path });
+    }
+    if !cfg_path.is_file() {
+        return Err(TtsError::ModelNotInstalled { path: cfg_path });
+    }
+
+    let cfg_raw = fs::read_to_string(&cfg_path)?;
+    let config: PiperConfig = serde_json::from_str(&cfg_raw).map_err(|e| {
+        TtsError::Inference(format!("invalid Piper config `{}`: {e}", cfg_path.display()))
+    })?;
+    let session = build_ort_session(&model_path, "Piper VITS")?;
+    let slot = Arc::new(Mutex::new(PiperVoiceState { session, config }));
+
+    let mut cache = piper_sessions
+        .lock()
+        .map_err(|_| TtsError::Inference("Piper sessions mutex poisoned".to_string()))?;
+    let entry = cache.entry(voice.to_string()).or_insert(slot);
+    Ok(Arc::clone(entry))
+}
+
+fn synthesize_piper_blocking(
+    text: &str,
+    voice: &str,
+    piper_dir: &Path,
+    piper_sessions: &PiperCache,
+) -> Result<Vec<u8>, TtsError> {
+    let slot = load_piper_voice_slot(voice, piper_dir, piper_sessions)?;
+    let mut guard = slot
+        .lock()
+        .map_err(|_| TtsError::Inference("Piper voice mutex poisoned".to_string()))?;
+
+    let espeak_candidates = espeak_voices_for_piper(&guard.config.espeak.voice, voice);
+    let ipa = phonemize_with_espeak(text, &espeak_candidates)?;
+    let ids = tokenize_piper_ipa(&ipa, &guard.config.phoneme_id_map);
+    if ids.len() <= 3 {
+        return Err(TtsError::Phonemizer(
+            "espeak-ng produced no Piper-compatible phoneme tokens".to_string(),
+        ));
+    }
+
+    let seq_len = ids.len();
+    let sample_rate = guard.config.audio.sample_rate;
+    let scales_data = vec![
+        guard.config.inference.noise_scale,
+        guard.config.inference.length_scale,
+        guard.config.inference.noise_w,
+    ];
+
+    let input_tensor = Tensor::from_array(([1usize, seq_len], ids))
+        .map_err(|e| TtsError::Inference(format!("failed to build Piper input tensor: {e}")))?;
+    let lengths_tensor = Tensor::from_array(([1usize], vec![seq_len as i64]))
+        .map_err(|e| TtsError::Inference(format!("failed to build Piper lengths tensor: {e}")))?;
+    let scales_tensor = Tensor::from_array(([3usize], scales_data))
+        .map_err(|e| TtsError::Inference(format!("failed to build Piper scales tensor: {e}")))?;
+
+    let outputs = guard
+        .session
+        .run(ort::inputs![
+            "input" => input_tensor,
+            "input_lengths" => lengths_tensor,
+            "scales" => scales_tensor
+        ])
+        .map_err(|e| TtsError::Inference(format!("Piper ONNX inference failed: {e}")))?;
+
+    let (_shape, audio_slice) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| TtsError::Inference(format!("failed to extract Piper PCM output: {e}")))?;
+
+    encode_wav_pcm16(audio_slice, sample_rate)
+}
+
 fn synthesize_kokoro_blocking(
     text: &str,
     voice: &str,
@@ -640,12 +981,7 @@ fn synthesize_kokoro_blocking(
         .lock()
         .map_err(|_| TtsError::Inference("Kokoro ONNX session mutex poisoned".to_string()))?;
     if guard.is_none() {
-        let session = Session::builder()
-            .map_err(|e| TtsError::Inference(format!("ORT session builder failed: {e}")))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| TtsError::Inference(format!("ORT optimization config failed: {e}")))?
-            .commit_from_file(model_path)
-            .map_err(|e| TtsError::Inference(format!("failed to load Kokoro ONNX model: {e}")))?;
+        let session = build_ort_session(model_path, "Kokoro")?;
         *guard = Some(session);
     }
 

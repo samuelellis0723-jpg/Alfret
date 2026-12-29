@@ -14,8 +14,9 @@ use alfred_server::services::voice::stt::{
     TARGET_SAMPLE_RATE,
 };
 use alfred_server::services::voice::tts::{
-    chunk_tokens, encode_wav_pcm16, strip_markdown, tokenize_ipa, TtsEngine, TtsError,
-    KOKORO_SAMPLE_RATE, MAX_CACHEABLE_CHARS, MAX_PHONEME_TOKENS, VOICE_EN, VOICE_ES,
+    chunk_tokens, encode_wav_pcm16, strip_markdown, tokenize_ipa, tokenize_piper_ipa, TtsEngine,
+    TtsError, KOKORO_SAMPLE_RATE, MAX_CACHEABLE_CHARS, MAX_PHONEME_TOKENS, PIPER_SAMPLE_RATE,
+    PIPER_VOICE_EN, PIPER_VOICE_ES, VOICE_EN, VOICE_ES,
 };
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -374,9 +375,9 @@ async fn tts_synthesizes_real_kokoro_es_and_en_when_models_present() {
     assert!(status.model_installed);
     assert!(status.ready, "expected ready=true, status={status:?}");
 
-    // Spanish synthesis -> em_alex
+    // Spanish synthesis -> em_alex (explicit Kokoro voice fallback)
     let es_text = "Hola señor, todos los sistemas de Alfred están listos.";
-    let (es_wav, es_voice, es_hit) = tts.synthesize_wav(es_text, None).await.unwrap();
+    let (es_wav, es_voice, es_hit) = tts.synthesize_wav(es_text, Some(VOICE_ES)).await.unwrap();
     assert!(!es_hit);
     assert_eq!(es_voice, VOICE_ES);
     let (es_spec, es_samples, es_rms) = wav_rms(&es_wav);
@@ -394,14 +395,14 @@ async fn tts_synthesizes_real_kokoro_es_and_en_when_models_present() {
         let mode = fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "expected 0o600 cache file mode, got {mode:o}");
     }
-    let (es_wav2, es_voice2, es_hit2) = tts.synthesize_wav(es_text, None).await.unwrap();
+    let (es_wav2, es_voice2, es_hit2) = tts.synthesize_wav(es_text, Some(VOICE_ES)).await.unwrap();
     assert!(es_hit2);
     assert_eq!(es_voice2, VOICE_ES);
     assert_eq!(es_wav2, es_wav);
 
-    // English synthesis -> bm_george
+    // English synthesis -> bm_george (explicit Kokoro voice fallback)
     let en_text = "Good morning sir, all local systems are ready for your command.";
-    let (en_wav, en_voice, en_hit) = tts.synthesize_wav(en_text, None).await.unwrap();
+    let (en_wav, en_voice, en_hit) = tts.synthesize_wav(en_text, Some(VOICE_EN)).await.unwrap();
     assert!(!en_hit);
     assert_eq!(en_voice, VOICE_EN);
     let (en_spec, en_samples, en_rms) = wav_rms(&en_wav);
@@ -414,7 +415,10 @@ async fn tts_synthesizes_real_kokoro_es_and_en_when_models_present() {
     // Long utterance (> 510 phoneme tokens) exercises multi-chunk synthesis end-to-end.
     let long_sentence = "Hola señor, este es un mensaje extenso para comprobar la segmentación automática en fragmentos seguros sin superar el límite de quinientos diez tokens de Kokoro. ";
     let long_text = long_sentence.repeat(5);
-    let (long_wav, long_voice, long_hit) = tts.synthesize_wav(&long_text, None).await.unwrap();
+    let (long_wav, long_voice, long_hit) = tts
+        .synthesize_wav(&long_text, Some(VOICE_ES))
+        .await
+        .unwrap();
     assert!(!long_hit);
     assert_eq!(long_voice, VOICE_ES);
     let (_, long_samples, long_rms) = wav_rms(&long_wav);
@@ -663,4 +667,82 @@ async fn stt_reports_missing_models_cleanly_without_panicking() {
         }
         other => panic!("expected ModelNotInstalled, got {other:?}"),
     }
+}
+
+#[test]
+fn piper_tokenize_ipa_interleaves_bos_pad_eos_and_handles_diphthongs() {
+    let mut map = std::collections::HashMap::new();
+    map.insert("_".to_string(), vec![0i64]);
+    map.insert("^".to_string(), vec![1i64]);
+    map.insert("$".to_string(), vec![2i64]);
+    map.insert(" ".to_string(), vec![3i64]);
+    map.insert("a".to_string(), vec![14i64]);
+    map.insert("h".to_string(), vec![20i64]);
+    map.insert("ɪ".to_string(), vec![60i64]);
+    map.insert("aɪ".to_string(), vec![101i64]);
+
+    // "haɪ a" -> BOS(1), pad(0), 'h'(20), pad(0), 'aɪ'(101), pad(0), ' '(3), pad(0), 'a'(14), pad(0), EOS(2)
+    let ids = tokenize_piper_ipa("haɪ a", &map);
+    assert_eq!(ids, vec![1, 0, 20, 0, 101, 0, 3, 0, 14, 0, 2]);
+}
+
+#[tokio::test]
+async fn piper_synthesizes_es_and_en_under_one_second_when_warm() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let models_dir = PathBuf::from(home).join(".config/alfred/models");
+    if !models_dir
+        .join("piper/es_MX-ald-medium.onnx")
+        .is_file()
+        || !models_dir
+            .join("piper/en_GB-alan-medium.onnx")
+            .is_file()
+    {
+        return;
+    }
+
+    let temp_cache = TempDir::new().unwrap();
+    let tts = TtsEngine::new(&models_dir, temp_cache.path());
+    let status = tts.status();
+    assert_eq!(status.engine, "piper-vits");
+    assert!(status.ready);
+
+    tts.warm_up().await;
+
+    let t_es = std::time::Instant::now();
+    let (wav_es, voice_es, hit_es) = tts
+        .synthesize_wav("Buenos días señor, sistemas listos para operar.", None)
+        .await
+        .expect("Piper ES synthesis");
+    let elapsed_es = t_es.elapsed();
+    assert!(!hit_es);
+    assert_eq!(voice_es, PIPER_VOICE_ES);
+    let (spec_es, samples_es, rms_es) = wav_rms(&wav_es);
+    assert_eq!(spec_es.sample_rate, PIPER_SAMPLE_RATE);
+    assert_eq!(spec_es.channels, 1);
+    assert!(samples_es > 4000, "too few ES samples: {samples_es}");
+    assert!(rms_es > 0.005, "ES audio too quiet: rms={rms_es}");
+    assert!(
+        elapsed_es.as_secs_f32() < 1.0,
+        "Piper ES latency too high: {elapsed_es:?}"
+    );
+
+    let t_en = std::time::Instant::now();
+    let (wav_en, voice_en, hit_en) = tts
+        .synthesize_wav("Good morning sir, all systems are ready.", None)
+        .await
+        .expect("Piper EN synthesis");
+    let elapsed_en = t_en.elapsed();
+    assert!(!hit_en);
+    assert_eq!(voice_en, PIPER_VOICE_EN);
+    let (spec_en, samples_en, rms_en) = wav_rms(&wav_en);
+    assert_eq!(spec_en.sample_rate, PIPER_SAMPLE_RATE);
+    assert_eq!(spec_en.channels, 1);
+    assert!(samples_en > 4000, "too few EN samples: {samples_en}");
+    assert!(rms_en > 0.005, "EN audio too quiet: rms={rms_en}");
+    assert!(
+        elapsed_en.as_secs_f32() < 1.0,
+        "Piper EN latency too high: {elapsed_en:?}"
+    );
 }

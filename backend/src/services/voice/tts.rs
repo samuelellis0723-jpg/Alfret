@@ -28,8 +28,8 @@ pub const MAX_CACHEABLE_CHARS: usize = 240;
 const EDGE_WSS_BASE: &str =
     "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1";
 const EDGE_TRUSTED_CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-const EDGE_CHROMIUM_FULL_VERSION: &str = "130.0.2849.68";
-const EDGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0";
+const EDGE_CHROMIUM_FULL_VERSION: &str = "143.0.3650.75";
+const EDGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0";
 const WIN_EPOCH_SECS: u64 = 11_644_473_600;
 const S_TO_100NS_TICKS: u64 = 10_000_000;
 const GEC_WINDOW_SECS: u64 = 300;
@@ -238,6 +238,7 @@ async fn synthesize_edge_ws(text: &str, voice: &str, ws_url: &str) -> Result<Vec
         .into_client_request()
         .map_err(|e| TtsError::RequestBuild(e.to_string()))?;
 
+    let muid = Uuid::new_v4().simple().to_string().to_uppercase();
     let headers = request.headers_mut();
     headers.insert("Pragma", HeaderValue::from_static("no-cache"));
     headers.insert("Cache-Control", HeaderValue::from_static("no-cache"));
@@ -254,6 +255,9 @@ async fn synthesize_edge_ws(text: &str, voice: &str, ws_url: &str) -> Result<Vec
         "Accept-Language",
         HeaderValue::from_static("en-US,en;q=0.9"),
     );
+    if let Ok(cookie_val) = HeaderValue::from_str(&format!("muid={muid};")) {
+        headers.insert("Cookie", cookie_val);
+    }
 
     let (mut ws, _) = connect_async(request)
         .await

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alfred_core::{ChatMessage, ChatRequest, LlmDelta, LlmRouter, Role, SafetyGuard, SecretStore, ToolCall, ToolDef};
 use futures_util::StreamExt;
@@ -17,6 +17,7 @@ use crate::services::vault::{ApiHub, VaultGuard, VaultService, WriteOutcome};
 
 const MAX_TOOL_ROUNDS: usize = 5;
 const HISTORY_LIMIT: usize = 30;
+const NOCA_BLOCKING_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Errors returned by [`BrainOrchestrator`].
 #[derive(Debug, Error)]
@@ -211,8 +212,34 @@ impl BrainOrchestrator {
                 }
                 Ok(msg)
             }
-            "computer_power" => Ok(self.noca.computer.execute_approved_power(action)?),
-            "computer_input" => Ok(self.noca.computer.execute_approved_input(action)?),
+            "computer_power" => {
+                let computer = self.noca.computer.clone();
+                let action_owned = action.clone();
+                let res = tokio::time::timeout(
+                    NOCA_BLOCKING_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        computer.execute_approved_power(&action_owned)
+                    }),
+                )
+                .await
+                .map_err(|_| NocaError::Timeout(NOCA_BLOCKING_TIMEOUT.as_secs()))?
+                .map_err(|e| NocaError::Execution(format!("error en tarea bloqueante: {e}")))??;
+                Ok(res)
+            }
+            "computer_input" => {
+                let computer = self.noca.computer.clone();
+                let action_owned = action.clone();
+                let res = tokio::time::timeout(
+                    NOCA_BLOCKING_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        computer.execute_approved_input(&action_owned)
+                    }),
+                )
+                .await
+                .map_err(|_| NocaError::Timeout(NOCA_BLOCKING_TIMEOUT.as_secs()))?
+                .map_err(|e| NocaError::Execution(format!("error en tarea bloqueante: {e}")))??;
+                Ok(res)
+            }
             other => Ok(format!("Acción `{other}` confirmada, sin manejador registrado.")),
         }
     }
@@ -580,8 +607,11 @@ impl BrainOrchestrator {
                 }
             }
             "system_status" => {
-                let status = self.noca.computer.system_status();
-                serde_json::to_string(&status).unwrap_or_default()
+                let computer = self.noca.computer.clone();
+                match tokio::task::spawn_blocking(move || computer.system_status()).await {
+                    Ok(status) => serde_json::to_string(&status).unwrap_or_default(),
+                    Err(err) => format!("Error leyendo estado del sistema: {err}"),
+                }
             }
             "browser_open" => {
                 let url = tc
@@ -601,7 +631,16 @@ impl BrainOrchestrator {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let cwd = tc.arguments.get("cwd").and_then(Value::as_str);
-                match self.noca.terminal.prepare_command(command, cwd) {
+                let extra_secrets = self
+                    .secrets
+                    .read()
+                    .map(|s| s.all_secret_values())
+                    .unwrap_or_default();
+                match self
+                    .noca
+                    .terminal
+                    .prepare_command_with_secrets(command, cwd, &extra_secrets)
+                {
                     Ok(pending) => {
                         let action = self.confirm.propose(conv_id, pending);
                         let reason = "Ejecución de comando en terminal requiere confirmación explícita".to_string();

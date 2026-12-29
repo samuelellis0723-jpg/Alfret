@@ -329,3 +329,104 @@ async fn computer_degrades_cleanly_for_missing_tools_and_blocks_shell_meta_in_op
     }
     let _ = computer.is_escape_pressed();
 }
+
+#[test]
+fn xdotool_validation_blocks_exec_chaining_and_non_string_args() {
+    let computer = ComputerController::new();
+
+    // Non-string JSON element inside args must be rejected (never silently dropped).
+    let non_string_args = PendingAction::new(
+        "computer_input",
+        "non-string",
+        json!({ "input_kind": "click", "args": [1] }),
+    );
+    assert!(matches!(
+        computer.execute_approved_input(&non_string_args),
+        Err(NocaError::InvalidInput(_))
+    ));
+
+    // Chained `exec` smuggling via `key` must be rejected.
+    for bad_keys in [
+        vec!["Return".to_string(), "exec".to_string(), "id".to_string()],
+        vec!["Return exec id".to_string()],
+        vec!["--window".to_string(), "1".to_string()],
+        vec!["exec".to_string()],
+        vec![],
+    ] {
+        let action = computer.prepare_input_action("key", bad_keys.clone());
+        assert!(
+            matches!(
+                computer.execute_approved_input(&action),
+                Err(NocaError::InvalidInput(_))
+            ),
+            "expected key args to be rejected: {bad_keys:?}"
+        );
+    }
+
+    // `type` with multiple args (exec smuggling) or empty text must be rejected.
+    for bad_type in [
+        vec!["hello".to_string(), "exec".to_string(), "id".to_string()],
+        vec!["".to_string()],
+        vec![],
+    ] {
+        let action = computer.prepare_input_action("type", bad_type.clone());
+        assert!(
+            matches!(
+                computer.execute_approved_input(&action),
+                Err(NocaError::InvalidInput(_))
+            ),
+            "expected type args to be rejected: {bad_type:?}"
+        );
+    }
+
+    // `mousemove`, `click`, and `windowactivate` strict arg validation.
+    for (kind, bad_args) in [
+        ("mousemove", vec!["10".to_string()]),
+        ("mousemove", vec!["--sync".to_string(), "10".to_string()]),
+        ("click", vec!["9".to_string()]),
+        ("click", vec!["1".to_string(), "exec".to_string()]),
+        ("windowactivate", vec!["-1".to_string()]),
+        ("windowactivate", vec!["12abc".to_string()]),
+    ] {
+        let action = computer.prepare_input_action(kind, bad_args.clone());
+        assert!(
+            matches!(
+                computer.execute_approved_input(&action),
+                Err(NocaError::InvalidInput(_))
+            ),
+            "expected {kind} args to be rejected: {bad_args:?}"
+        );
+    }
+
+    // Secret redaction in prepare_input_action preview.
+    let api_key = "sk-or-v1-inputpreviewsecret1234567890";
+    let secret_input = computer.prepare_input_action("type", vec![format!("token {api_key}")]);
+    assert!(
+        !secret_input.description.contains(api_key),
+        "secret must not leak in input action preview: {}",
+        secret_input.description
+    );
+}
+
+#[test]
+fn terminal_prepare_command_with_secrets_redacts_custom_secret_from_preview() {
+    let term = TerminalController::new();
+    let custom_secret = "alfred-super-custom-token-987654";
+    let action = term
+        .prepare_command_with_secrets(
+            &format!("curl -H 'X-Key: {custom_secret}' https://example.com"),
+            None,
+            &[custom_secret.to_string()],
+        )
+        .expect("prepare command with secrets");
+    assert!(
+        !action.description.contains(custom_secret),
+        "custom secret leaked into PendingAction description: {}",
+        action.description
+    );
+    assert!(
+        action.description.contains("[REDACTED"),
+        "expected redaction marker in description: {}",
+        action.description
+    );
+}

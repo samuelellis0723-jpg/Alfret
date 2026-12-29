@@ -59,6 +59,18 @@ impl TerminalController {
     /// Validates `cmd`/`cwd` and returns a [`PendingAction`] (`kind = "terminal_exec"`)
     /// without executing anything.
     pub fn prepare_command(&self, cmd: &str, cwd: Option<&str>) -> Result<PendingAction, NocaError> {
+        self.prepare_command_with_secrets(cmd, cwd, &[])
+    }
+
+    /// Validates `cmd`/`cwd` and returns a [`PendingAction`] (`kind = "terminal_exec"`),
+    /// redacting built-in secret patterns and exact `extra_secrets` from its description.
+    /// Never executes anything.
+    pub fn prepare_command_with_secrets(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+        extra_secrets: &[String],
+    ) -> Result<PendingAction, NocaError> {
         if cmd.trim().is_empty() || cmd.contains('\0') {
             return Err(NocaError::InvalidInput(
                 "El comando de terminal no puede estar vacío ni contener bytes NUL.".to_string(),
@@ -74,7 +86,7 @@ impl TerminalController {
             None => None,
         };
 
-        let preview = SafetyGuard::redact(cmd);
+        let preview = SafetyGuard::redact_with_secrets(cmd, extra_secrets);
         Ok(PendingAction::new(
             "terminal_exec",
             format!("Ejecutar comando en terminal: `{preview}`"),

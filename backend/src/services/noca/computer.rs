@@ -1,7 +1,8 @@
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use alfred_core::SafetyGuard;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
@@ -144,63 +145,107 @@ impl ComputerController {
         }
     }
 
-    /// Reads the clipboard using `wl-paste`, `xclip`, or `xsel`, returning
-    /// [`NocaError::ToolUnavailable`] cleanly if none are installed.
+    /// Reads the clipboard using `wl-paste` (only under Wayland), `xclip`, or `xsel`,
+    /// falling back across available candidates and returning [`NocaError::ToolUnavailable`]
+    /// cleanly if none are installed.
     pub fn clipboard_read(&self) -> Result<String, NocaError> {
-        let candidates: &[(&str, &[&str])] = &[
-            ("wl-paste", &["--no-newline"]),
-            ("xclip", &["-o", "-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--output"]),
-        ];
-        for &(bin, args) in candidates {
-            if let Some(path) = find_in_path(bin) {
-                let output = Command::new(path).args(args).output()?;
-                if output.status.success() {
+        let mut candidates: Vec<(&str, &[&str])> = Vec::with_capacity(3);
+        if wayland_active() {
+            candidates.push(("wl-paste", &["--no-newline"]));
+        }
+        candidates.push(("xclip", &["-o", "-selection", "clipboard"]));
+        candidates.push(("xsel", &["--clipboard", "--output"]));
+
+        let mut last_err: Option<NocaError> = None;
+        for (bin, args) in candidates {
+            let Some(path) = find_in_path(bin) else {
+                continue;
+            };
+            match Command::new(path).args(args).output() {
+                Ok(output) if output.status.success() => {
                     return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
                 }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(NocaError::Execution(format!(
-                    "`{bin}` falló al leer el portapapeles: {}",
-                    stderr.trim()
-                )));
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    last_err = Some(NocaError::Execution(format!(
+                        "`{bin}` falló al leer el portapapeles: {}",
+                        stderr.trim()
+                    )));
+                }
+                Err(err) => {
+                    last_err = Some(NocaError::Io(err));
+                }
             }
         }
-        Err(NocaError::ToolUnavailable(
-            "wl-paste/xclip/xsel".to_string(),
-        ))
+        Err(last_err.unwrap_or_else(|| NocaError::ToolUnavailable("wl-paste/xclip/xsel".to_string())))
     }
 
-    /// Writes `text` to the clipboard using `wl-copy`, `xclip`, or `xsel`, returning
-    /// [`NocaError::ToolUnavailable`] cleanly if none are installed.
+    /// Writes `text` to the clipboard using `wl-copy` (only under Wayland), `xclip`, or `xsel`,
+    /// falling back across available candidates, reaping children even on `BrokenPipe`, and
+    /// returning [`NocaError::ToolUnavailable`] cleanly if none are installed.
     pub fn clipboard_write(&self, text: &str) -> Result<(), NocaError> {
-        let candidates: &[(&str, &[&str])] = &[
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-        ];
-        for &(bin, args) in candidates {
-            if let Some(path) = find_in_path(bin) {
-                let mut child = Command::new(path)
-                    .args(args)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .spawn()?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(text.as_bytes())?;
+        let mut candidates: Vec<(&str, &[&str])> = Vec::with_capacity(3);
+        if wayland_active() {
+            candidates.push(("wl-copy", &[]));
+        }
+        candidates.push(("xclip", &["-selection", "clipboard"]));
+        candidates.push(("xsel", &["--clipboard", "--input"]));
+
+        let mut last_err: Option<NocaError> = None;
+        for (bin, args) in candidates {
+            let Some(path) = find_in_path(bin) else {
+                continue;
+            };
+            let mut child = match Command::new(path)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    last_err = Some(NocaError::Io(err));
+                    continue;
                 }
-                let output = child.wait_with_output()?;
-                if output.status.success() {
-                    return Ok(());
+            };
+
+            let mut write_err: Option<std::io::Error> = None;
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(err) = stdin.write_all(text.as_bytes()) {
+                    if err.kind() != ErrorKind::BrokenPipe {
+                        write_err = Some(err);
+                    }
                 }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(NocaError::Execution(format!(
+            }
+
+            let output = match child.wait_with_output() {
+                Ok(o) => o,
+                Err(err) => {
+                    last_err = Some(NocaError::Io(err));
+                    continue;
+                }
+            };
+
+            if output.status.success() && write_err.is_none() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.trim().is_empty() {
+                last_err = Some(NocaError::Execution(format!(
                     "`{bin}` falló al escribir en el portapapeles: {}",
                     stderr.trim()
                 )));
+            } else if let Some(err) = write_err {
+                last_err = Some(NocaError::Io(err));
+            } else {
+                last_err = Some(NocaError::Execution(format!(
+                    "`{bin}` falló al escribir en el portapapeles (código {:?})",
+                    output.status.code()
+                )));
             }
         }
-        Err(NocaError::ToolUnavailable("wl-copy/xclip/xsel".to_string()))
+        Err(last_err.unwrap_or_else(|| NocaError::ToolUnavailable("wl-copy/xclip/xsel".to_string())))
     }
 
     /// Launches an allowlisted desktop application directly (never via a shell).
@@ -275,28 +320,37 @@ impl ComputerController {
     }
 
     /// Prepares a GUI input action (`xdotool`) behind confirmation (`kind = "computer_input"`).
+    ///
+    /// Redacts secrets from the confirmation preview and records any validation failure so
+    /// invalid actions are flagged early and always re-validated before execution.
     pub fn prepare_input_action(
         &self,
         kind: impl Into<String>,
         args: Vec<String>,
     ) -> PendingAction {
         let kind_str = kind.into();
-        let preview = if args.is_empty() {
+        let raw_preview = if args.is_empty() {
             kind_str.clone()
         } else {
             format!("{kind_str} {}", args.join(" "))
         };
+        let preview = SafetyGuard::redact(&raw_preview);
+        let mut payload = json!({
+            "input_kind": kind_str,
+            "args": args,
+        });
+        if let Err(err) = validate_xdotool_args(&kind_str, &args) {
+            payload["validation_error"] = json!(err.to_string());
+        }
         PendingAction::new(
             "computer_input",
             format!("Ejecutar acción GUI (`xdotool {preview}`)"),
-            json!({
-                "input_kind": kind_str,
-                "args": args,
-            }),
+            payload,
         )
     }
 
-    /// Executes an already-approved `computer_input` action using `xdotool`, returning
+    /// Executes an already-approved `computer_input` action using `xdotool` with strict
+    /// per-subcommand validation (blocking `exec` chaining and non-string args), returning
     /// [`NocaError::ToolUnavailable`] cleanly if `xdotool` is absent.
     pub fn execute_approved_input(&self, action: &PendingAction) -> Result<String, NocaError> {
         if action.kind != "computer_input" {
@@ -310,34 +364,29 @@ impl ComputerController {
             .get("input_kind")
             .and_then(Value::as_str)
             .ok_or_else(|| NocaError::InvalidInput("falta el campo `input_kind`".to_string()))?;
-        let allowed_kinds = ["key", "type", "mousemove", "click", "windowactivate"];
-        if !allowed_kinds.contains(&input_kind) {
-            return Err(NocaError::InvalidInput(format!(
-                "subcomando `xdotool` no permitido: `{input_kind}`"
-            )));
-        }
-        let args: Vec<String> = action
+        let raw_args = action
             .payload
             .get("args")
             .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if args.iter().any(|a| a.contains('\0')) {
-            return Err(NocaError::InvalidInput(
-                "Los argumentos GUI contienen bytes NUL.".to_string(),
-            ));
+            .ok_or_else(|| {
+                NocaError::InvalidInput("el campo `args` debe ser una lista de cadenas".to_string())
+            })?;
+        let mut args = Vec::with_capacity(raw_args.len());
+        for item in raw_args {
+            let s = item.as_str().ok_or_else(|| {
+                NocaError::InvalidInput("todos los elementos de `args` deben ser cadenas".to_string())
+            })?;
+            args.push(s.to_string());
         }
+        let safe_argv = validate_xdotool_args(input_kind, &args)?;
 
         let Some(path) = find_in_path("xdotool") else {
             return Err(NocaError::ToolUnavailable("xdotool".to_string()));
         };
-        let output = Command::new(path).arg(input_kind).args(&args).output()?;
+        let output = Command::new(path)
+            .arg(input_kind)
+            .args(&safe_argv)
+            .output()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(NocaError::Execution(format!(
@@ -409,6 +458,92 @@ impl ComputerController {
             }
         }
         Ok(false)
+    }
+}
+
+fn wayland_active() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+fn validate_xdotool_args(input_kind: &str, args: &[String]) -> Result<Vec<String>, NocaError> {
+    if args.iter().any(|a| a.contains('\0')) {
+        return Err(NocaError::InvalidInput(
+            "Los argumentos GUI contienen bytes NUL.".to_string(),
+        ));
+    }
+    match input_kind {
+        "mousemove" => {
+            if args.len() != 2 {
+                return Err(NocaError::InvalidInput(
+                    "`mousemove` requiere exactamente 2 coordenadas enteras.".to_string(),
+                ));
+            }
+            if !args.iter().all(|a| a.parse::<i32>().is_ok()) {
+                return Err(NocaError::InvalidInput(
+                    "Las coordenadas de `mousemove` deben ser enteros válidos.".to_string(),
+                ));
+            }
+            Ok(vec!["--".to_string(), args[0].clone(), args[1].clone()])
+        }
+        "click" => {
+            if args.len() != 1 || !matches!(args[0].as_str(), "1" | "2" | "3" | "4" | "5") {
+                return Err(NocaError::InvalidInput(
+                    "`click` requiere exactamente un botón válido (1..=5).".to_string(),
+                ));
+            }
+            Ok(vec!["--".to_string(), args[0].clone()])
+        }
+        "windowactivate" => {
+            if args.len() != 1
+                || args[0].is_empty()
+                || !args[0].bytes().all(|b| b.is_ascii_digit())
+                || args[0].parse::<u64>().is_err()
+            {
+                return Err(NocaError::InvalidInput(
+                    "`windowactivate` requiere exactamente un ID numérico no negativo.".to_string(),
+                ));
+            }
+            Ok(vec!["--".to_string(), args[0].clone()])
+        }
+        "type" => {
+            if args.len() != 1 || args[0].is_empty() {
+                return Err(NocaError::InvalidInput(
+                    "`type` requiere exactamente un argumento de texto no vacío.".to_string(),
+                ));
+            }
+            Ok(vec![
+                "--clearmodifiers".to_string(),
+                "--".to_string(),
+                args[0].clone(),
+            ])
+        }
+        "key" => {
+            if args.is_empty() || args.len() > 8 {
+                return Err(NocaError::InvalidInput(
+                    "`key` requiere entre 1 y 8 combinaciones de teclas.".to_string(),
+                ));
+            }
+            for key in args {
+                if key.is_empty()
+                    || key.starts_with('-')
+                    || key.eq_ignore_ascii_case("exec")
+                    || !key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'+')
+                {
+                    return Err(NocaError::InvalidInput(format!(
+                        "Tecla o secuencia `xdotool key` no permitida: `{key}`"
+                    )));
+                }
+            }
+            let mut argv = Vec::with_capacity(args.len() + 1);
+            argv.push("--".to_string());
+            argv.extend(args.iter().cloned());
+            Ok(argv)
+        }
+        other => Err(NocaError::InvalidInput(format!(
+            "subcomando `xdotool` no permitido: `{other}`"
+        ))),
     }
 }
 

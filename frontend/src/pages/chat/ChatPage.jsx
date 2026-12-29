@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import ConfirmCard from '../../components/ui/ConfirmCard.jsx';
-import { MicIcon, VolumeIcon } from '../../components/ui/Icons.jsx';
+import {
+  ChevronDownIcon,
+  MicIcon,
+  PlusIcon,
+  SendIcon,
+  StopIcon,
+  WaveformIcon,
+} from '../../components/ui/Icons.jsx';
 import { useAlfred } from '../../context/AlfredContext.jsx';
 import useHandsFreeVad from '../../hooks/useHandsFreeVad.js';
 import useTtsPlayer from '../../hooks/useTtsPlayer.js';
@@ -22,7 +29,7 @@ function prefersReducedMotion() {
 }
 
 export default function ChatPage() {
-  const { onboardingPending, setOnboardingPending, refreshStatus } = useAlfred();
+  const { health, healthError, onboardingPending, setOnboardingPending, refreshStatus } = useAlfred();
   const [messages, setMessages] = useState([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [input, setInput] = useState('');
@@ -32,10 +39,13 @@ export default function ChatPage() {
   const [pendingConfirm, setPendingConfirm] = useState(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState(false);
+  const [openMenu, setOpenMenu] = useState(null); // 'plus' | 'voice' | null
 
   const abortRef = useRef(null);
   const scrollRef = useRef(null);
   const bottomRef = useRef(null);
+  const textareaRef = useRef(null);
+  const composerWrapRef = useRef(null);
   const nearBottomRef = useRef(true);
   const autoSpeakRef = useRef(false);
   const sendMessageRef = useRef(null);
@@ -46,6 +56,33 @@ export default function ChatPage() {
   useEffect(() => {
     autoSpeakRef.current = autoSpeak;
   }, [autoSpeak]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+  }, [input]);
+
+  useEffect(() => {
+    if (!openMenu) return undefined;
+    const onPointerDown = (ev) => {
+      if (composerWrapRef.current && !composerWrapRef.current.contains(ev.target)) {
+        setOpenMenu(null);
+      }
+    };
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        setOpenMenu(null);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openMenu]);
 
   useEffect(() => {
     let cancelled = false;
@@ -86,7 +123,7 @@ export default function ChatPage() {
 
   useEffect(() => {
     if (!nearBottomRef.current) return;
-    bottomRef.current?.scrollIntoView({
+    bottomRef.current?.scrollIntoView?.({
       behavior: prefersReducedMotion() ? 'auto' : 'smooth',
       block: 'end',
     });
@@ -98,6 +135,7 @@ export default function ChatPage() {
       if (!text || streaming) return;
 
       tts.stop();
+      setOpenMenu(null);
       setError('');
       setToolStatus('');
       setInput('');
@@ -139,7 +177,7 @@ export default function ChatPage() {
               }
             } else if (type === 'tool') {
               if (data?.status === 'running') {
-                setToolStatus(`Consultando ${data.name}...`);
+                setToolStatus(`Consultando ${data.name}…`);
               } else {
                 setToolStatus('');
               }
@@ -251,16 +289,27 @@ export default function ChatPage() {
     }
   };
 
+  const handleClearView = () => {
+    setMessages([]);
+    setPendingConfirm(null);
+    setError('');
+    setOpenMenu(null);
+  };
+
+  const serverOnline = Boolean(health?.status === 'ok' && !healthError);
+
   const voiceBadgeText =
     vad.status === 'listening'
-      ? 'Escuchando en manos libres'
+      ? 'Escuchando…'
       : vad.status === 'speaking'
-        ? 'Capturando tu voz'
+        ? 'Capturando voz…'
         : vad.status === 'transcribing'
-          ? 'Transcribiendo con Parakeet'
+          ? 'Transcribiendo…'
           : tts.isSpeaking
-            ? 'Alfred hablando'
+            ? 'Hablando…'
             : '';
+
+  const voiceOptionsActive = vad.isHandsFree || autoSpeak;
 
   return (
     <section className="chat-page" aria-label="Conversación con Alfred">
@@ -293,156 +342,267 @@ export default function ChatPage() {
         </div>
       </header>
 
-      <div className="chat-scroll" ref={scrollRef} onScroll={handleScroll}>
-        <div className="chat-inner">
-          {onboardingPending && (
-            <div className="banner banner-brass" role="status">
-              <span>
-                Entrevista inicial pendiente. Cuéntale a Alfred un poco sobre ti o tus
-                prioridades para completar <code className="mono">10-Usuario/</code>.
+      <div className="chat-stage">
+        <div className="chat-card">
+          <div className="chat-card-header">
+            <div className="chat-card-brand">
+              <span
+                className={`status-dot ${serverOnline ? 'ok' : 'err'}`}
+                aria-hidden="true"
+              />
+              <span className="chat-card-name">Alfred</span>
+            </div>
+            {voiceBadgeText && (
+              <span className="chat-card-voice-state" aria-live="polite">
+                {voiceBadgeText}
               </span>
-            </div>
-          )}
-
-          {(error || vad.error) && (
-            <div className="banner banner-err" role="alert">
-              <span>{error || vad.error}</span>
-            </div>
-          )}
-
-          {tts.error && (
-            <div className="banner banner-brass" role="status">
-              <span>{tts.error}</span>
-              <button
-                type="button"
-                className="btn btn-compact btn-ghost banner-dismiss"
-                onClick={tts.clearError}
-              >
-                Cerrar
-              </button>
-            </div>
-          )}
-
-          {loadingHistory ? (
-            <p className="section-desc" aria-live="polite">
-              Cargando conversación...
-            </p>
-          ) : (
-            messages.length === 0 &&
-            !streaming && (
-              <div className="chat-empty">
-                <h2>¿En qué te apoyo ahora?</h2>
-                <p>
-                  Puedes escribir o activar el micrófono para consultar tu bóveda,
-                  capturar pendientes o revisar el estado de tus herramientas.
-                </p>
-              </div>
-            )
-          )}
-
-          {messages.map((msg) => (
-            <article
-              key={msg.id}
-              className={`msg-row ${msg.role === 'user' ? 'user' : 'assistant'}`}
-            >
-              <span className="msg-author">
-                {msg.role === 'user' ? 'Tú' : 'Alfred'}
-              </span>
-              <div className="msg-bubble">{msg.content}</div>
-              {msg.role === 'assistant' && msg.content.trim() && (
-                <button
-                  type="button"
-                  className="msg-speak-btn"
-                  onClick={() => tts.speak(msg.content)}
-                >
-                  Leer en voz alta
-                </button>
-              )}
-            </article>
-          ))}
-
-          {toolStatus && (
-            <p className="tool-trace" aria-live="polite">
-              {toolStatus}
-            </p>
-          )}
-
-          {pendingConfirm && (
-            <ConfirmCard
-              action={pendingConfirm}
-              busy={confirmBusy}
-              ttlSeconds={120}
-              onConfirm={(action) => handleResolveConfirm(action, true)}
-              onCancel={(action) => handleResolveConfirm(action, false)}
-            />
-          )}
-
-          <div ref={bottomRef} />
-        </div>
-      </div>
-
-      <div className="chat-composer-wrap">
-        <form className="chat-composer" onSubmit={handleFormSubmit}>
-          <div className="composer-input-row">
-            <label htmlFor="chat-input" className="sr-only">
-              Mensaje para Alfred
-            </label>
-            <textarea
-              id="chat-input"
-              className="composer-textarea"
-              rows={2}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder="Escribe un mensaje..."
-              disabled={streaming}
-            />
-            {streaming ? (
-              <button type="button" className="btn" onClick={handleStopStream}>
-                Detener
-              </button>
-            ) : (
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={!input.trim()}
-              >
-                Enviar
-              </button>
             )}
           </div>
 
-          <div className="composer-controls">
-            <div className="composer-voice-group">
-              <button
-                type="button"
-                className={`btn btn-compact${vad.isRecordingPtt ? ' btn-active' : ''}`}
-                aria-pressed={vad.isRecordingPtt}
-                onClick={togglePtt}
-              >
-                <MicIcon size={15} />
-                <span>{vad.isRecordingPtt ? 'Detener dictado' : 'Dictar'}</span>
-              </button>
-              <button
-                type="button"
-                className={`btn btn-compact${vad.isHandsFree ? ' btn-active' : ''}`}
-                aria-pressed={vad.isHandsFree}
-                onClick={toggleHandsFree}
-              >
-                <span>{vad.isHandsFree ? 'Pausar manos libres' : 'Manos libres'}</span>
-              </button>
-              <button
-                type="button"
-                className={`btn btn-compact${autoSpeak ? ' btn-active' : ''}`}
-                aria-pressed={autoSpeak}
-                onClick={() => setAutoSpeak((prev) => !prev)}
-              >
-                <VolumeIcon size={15} />
-                <span>{autoSpeak ? 'Respuesta hablada' : 'Solo texto'}</span>
-              </button>
+          <div className="chat-scroll" ref={scrollRef} onScroll={handleScroll}>
+            <div className="chat-inner">
+              {onboardingPending && (
+                <div className="banner banner-brass" role="status">
+                  <span>
+                    Entrevista inicial pendiente. Cuéntale a Alfred un poco sobre ti o tus
+                    prioridades para completar <code className="mono">10-Usuario/</code>.
+                  </span>
+                </div>
+              )}
+
+              {(error || vad.error) && (
+                <div className="banner banner-err" role="alert">
+                  <span>{error || vad.error}</span>
+                </div>
+              )}
+
+              {tts.error && (
+                <div className="banner banner-brass" role="status">
+                  <span>{tts.error}</span>
+                  <button
+                    type="button"
+                    className="btn btn-compact btn-ghost banner-dismiss"
+                    onClick={tts.clearError}
+                  >
+                    Cerrar
+                  </button>
+                </div>
+              )}
+
+              {loadingHistory ? (
+                <p className="section-desc" aria-live="polite">
+                  Cargando conversación…
+                </p>
+              ) : (
+                messages.length === 0 &&
+                !streaming && (
+                  <div className="chat-empty">
+                    <h2>Buenas tardes, señor. Alfred a su servicio.</h2>
+                    <p>
+                      Escriba o use el micrófono para consultar su bóveda, revisar
+                      pendientes o ejecutar sus herramientas.
+                    </p>
+                  </div>
+                )
+              )}
+
+              {messages.map((msg, idx) => {
+                const isLastAssistant =
+                  msg.role === 'assistant' && idx === messages.length - 1 && streaming;
+
+                if (msg.role === 'assistant') {
+                  return (
+                    <article key={msg.id} className="msg-row assistant">
+                      <div className="msg-assistant-card">
+                        <div className="msg-assistant-head">
+                          <span className="msg-assistant-name">Alfred</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="msg-status-ok">
+                            {isLastAssistant ? 'Respondiendo…' : 'Listo'}
+                          </span>
+                        </div>
+                        <div className="msg-bubble">
+                          {msg.content || (isLastAssistant ? '…' : '')}
+                        </div>
+                        {msg.content.trim() && (
+                          <button
+                            type="button"
+                            className="msg-speak-btn"
+                            onClick={() => tts.speak(msg.content)}
+                          >
+                            Leer en voz alta
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                }
+
+                return (
+                  <article key={msg.id} className="msg-row user">
+                    <span className="msg-author">TÚ</span>
+                    <div className="msg-bubble">{msg.content}</div>
+                  </article>
+                );
+              })}
+
+              {toolStatus && (
+                <p className="tool-trace" aria-live="polite">
+                  {toolStatus}
+                </p>
+              )}
+
+              {pendingConfirm && (
+                <ConfirmCard
+                  action={pendingConfirm}
+                  busy={confirmBusy}
+                  ttlSeconds={120}
+                  onConfirm={(action) => handleResolveConfirm(action, true)}
+                  onCancel={(action) => handleResolveConfirm(action, false)}
+                />
+              )}
+
+              <div ref={bottomRef} />
             </div>
           </div>
-        </form>
+
+          <div className="chat-composer-wrap" ref={composerWrapRef}>
+            {openMenu === 'plus' && (
+              <div className="composer-popover composer-popover-left" role="menu" aria-label="Acciones rápidas">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-item"
+                  onClick={handleClearView}
+                >
+                  Limpiar vista actual
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-item"
+                  onClick={() => sendMessage('Revisemos mis proyectos pendientes y qué falta.')}
+                >
+                  Revisar proyectos pendientes
+                </button>
+                {onboardingPending && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="popover-item"
+                    onClick={() => sendMessage('Iniciemos mi entrevista inicial de onboarding.')}
+                  >
+                    Iniciar entrevista inicial
+                  </button>
+                )}
+              </div>
+            )}
+
+            {openMenu === 'voice' && (
+              <div className="composer-popover composer-popover-right" role="menu" aria-label="Opciones de voz">
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={vad.isHandsFree}
+                  className={`popover-item${vad.isHandsFree ? ' active' : ''}`}
+                  onClick={toggleHandsFree}
+                >
+                  <span>Manos libres (VAD)</span>
+                  <span className="popover-badge">{vad.isHandsFree ? 'Activo' : 'Off'}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={autoSpeak}
+                  className={`popover-item${autoSpeak ? ' active' : ''}`}
+                  onClick={() => setAutoSpeak((v) => !v)}
+                >
+                  <span>Leer respuestas en voz</span>
+                  <span className="popover-badge">{autoSpeak ? 'Activo' : 'Solo texto'}</span>
+                </button>
+              </div>
+            )}
+
+            <form className="chat-composer" onSubmit={handleFormSubmit}>
+              <div className="composer-pill">
+                <button
+                  type="button"
+                  className={`composer-icon-btn${openMenu === 'plus' ? ' active' : ''}`}
+                  aria-label="Más opciones"
+                  aria-expanded={openMenu === 'plus'}
+                  onClick={() => setOpenMenu((m) => (m === 'plus' ? null : 'plus'))}
+                  title="Acciones rápidas"
+                >
+                  <PlusIcon size={16} />
+                </button>
+
+                <label htmlFor="chat-input" className="sr-only">
+                  Mensaje para Alfred
+                </label>
+                <textarea
+                  ref={textareaRef}
+                  id="chat-input"
+                  className="composer-input"
+                  rows={1}
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  placeholder="Preguntarle a Alfred"
+                  disabled={streaming}
+                />
+
+                <div className="composer-actions">
+                  <button
+                    type="button"
+                    className={`composer-icon-btn composer-voice-menu-btn${voiceOptionsActive ? ' active' : ''}`}
+                    aria-label="Opciones de voz"
+                    aria-expanded={openMenu === 'voice'}
+                    onClick={() => setOpenMenu((m) => (m === 'voice' ? null : 'voice'))}
+                    title="Opciones de voz y manos libres"
+                  >
+                    <WaveformIcon size={16} />
+                    <ChevronDownIcon size={11} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`composer-icon-btn${vad.isRecordingPtt ? ' active' : ''}`}
+                    aria-label={vad.isRecordingPtt ? 'Detener dictado' : 'Dictar por voz'}
+                    aria-pressed={vad.isRecordingPtt}
+                    disabled={streaming || vad.isHandsFree}
+                    onClick={togglePtt}
+                    title={vad.isRecordingPtt ? 'Detener dictado' : 'Dictar por voz'}
+                  >
+                    <MicIcon size={16} />
+                  </button>
+
+                  {streaming ? (
+                    <button
+                      type="button"
+                      className="composer-icon-btn composer-send-btn"
+                      aria-label="Detener respuesta"
+                      onClick={handleStopStream}
+                      title="Detener respuesta"
+                    >
+                      <StopIcon size={13} />
+                    </button>
+                  ) : (
+                    input.trim() && (
+                      <button
+                        type="submit"
+                        className="composer-icon-btn composer-send-btn"
+                        aria-label="Enviar"
+                        title="Enviar"
+                      >
+                        <SendIcon size={15} />
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
       </div>
     </section>
   );

@@ -471,3 +471,58 @@ describe('Confirmaciones destructivas en dos pasos', () => {
     });
   });
 });
+
+describe('ChatPage rediseñado (tarjeta compacta + compositor pill)', () => {
+  it('renderiza tarjeta Alfred, estado Listo en respuesta, placeholder Preguntarle a Alfred y popovers + / voz', async () => {
+    const ChatPage = (await import('../pages/chat/ChatPage.jsx')).default;
+    globalThis.fetch = vi.fn((url) => {
+      const path = String(url);
+      if (path.includes('/chat/history')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            conversation_id: 'default',
+            messages: [
+              { id: 1, role: 'assistant', content: 'Buenas tardes, señor. Alfred a su servicio.' },
+              { id: 2, role: 'user', content: 'hola' },
+            ],
+          }),
+        });
+      }
+      if (path.includes('/health')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'ok', vault_exists: true, vault_note_count: 5 }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ stt: { parakeet_installed: true, vad_installed: true }, tts: { enabled: true } }),
+      });
+    });
+
+    render(
+      <AlfredProvider>
+        <ChatPage />
+      </AlfredProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Buenas tardes, señor. Alfred a su servicio.')).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('Listo')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('Preguntarle a Alfred')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Dictar por voz' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Más opciones' }));
+    expect(screen.getByRole('menuitem', { name: 'Limpiar vista actual' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Opciones de voz' }));
+    expect(screen.getByRole('menuitemcheckbox', { name: /Manos libres/i })).toBeInTheDocument();
+    expect(screen.getByRole('menuitemcheckbox', { name: /Leer respuestas en voz/i })).toBeInTheDocument();
+  });
+});

@@ -3,7 +3,9 @@
 
   /* Paleta base: grafito sereno + alabastro + latón envejecido */
   --surface-ink: #16181A;
+  --surface-card: #181A1D;
   --surface-panel: #1F2225;
+  --surface-pill: #202328;
   --surface-control: #272B2F;
   --surface-control-hover: #30353A;
   --surface-user-msg: #252A2F;
@@ -63,7 +65,9 @@
   :root {
     color-scheme: light;
     --surface-ink: #ECEEF0;
+    --surface-card: #FFFFFF;
     --surface-panel: #F7F8F9;
+    --surface-pill: #EFF1F4;
     --surface-control: #FFFFFF;
     --surface-control-hover: #E5E8EC;
     --surface-user-msg: #E2E6EA;

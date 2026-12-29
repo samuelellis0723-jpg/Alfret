@@ -98,6 +98,8 @@ export default function useHandsFreeVad({ onTranscript, onBargeIn }) {
   const sourceRef = useRef(null);
   const modeRef = useRef('none');
   const sampleRateRef = useRef(TARGET_SAMPLE_RATE);
+  const sessionGenRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const preRollRef = useRef([]);
   const captureChunksRef = useRef([]);
@@ -150,29 +152,44 @@ export default function useHandsFreeVad({ onTranscript, onBargeIn }) {
     silenceAccumMsRef.current = 0;
   }, []);
 
-  const sendChunksForTranscription = useCallback(async (chunks) => {
-    if (!chunks.length || busyTranscribingRef.current) return;
-    busyTranscribingRef.current = true;
-    setStatus('transcribing');
-    setError('');
-
-    try {
-      const wav = encodeMonoWav16k(chunks, sampleRateRef.current);
-      const res = await transcribeAudio(wav, 'voz.wav');
-      const text = String(res?.text || '').trim();
-      if (text) {
-        onTranscriptRef.current?.(text);
+  const sendChunksForTranscription = useCallback(
+    async (chunks, originMode, sessionGen) => {
+      if (!chunks.length || busyTranscribingRef.current) return;
+      busyTranscribingRef.current = true;
+      if (mountedRef.current) {
+        setStatus('transcribing');
+        setError('');
       }
-    } catch (err) {
-      setError(err?.message || 'No se pudo transcribir el audio.');
-      setStatus('error');
-      return;
-    } finally {
-      busyTranscribingRef.current = false;
-    }
 
-    setStatus(modeRef.current === 'handsfree' ? 'listening' : 'idle');
-  }, []);
+      try {
+        const wav = encodeMonoWav16k(chunks, sampleRateRef.current);
+        const res = await transcribeAudio(wav, 'voz.wav');
+        const text = String(res?.text || '').trim();
+
+        const suppressed =
+          !mountedRef.current ||
+          (originMode === 'handsfree' &&
+            (sessionGenRef.current !== sessionGen || modeRef.current !== 'handsfree'));
+
+        if (!suppressed && text) {
+          onTranscriptRef.current?.(text, originMode);
+        }
+      } catch (err) {
+        if (mountedRef.current && (originMode === 'ptt' || sessionGenRef.current === sessionGen)) {
+          setError(err?.message || 'No se pudo transcribir el audio.');
+          setStatus('error');
+        }
+        return;
+      } finally {
+        busyTranscribingRef.current = false;
+      }
+
+      if (mountedRef.current) {
+        setStatus(modeRef.current === 'handsfree' ? 'listening' : 'idle');
+      }
+    },
+    []
+  );
 
   const openMic = useCallback(
     async (targetMode) => {
@@ -182,6 +199,7 @@ export default function useHandsFreeVad({ onTranscript, onBargeIn }) {
         return false;
       }
 
+      const myGen = ++sessionGenRef.current;
       teardownAudio();
       setError('');
 
@@ -194,11 +212,29 @@ export default function useHandsFreeVad({ onTranscript, onBargeIn }) {
             autoGainControl: true,
           },
         });
+
+        // Cancelar inmediatamente si se detuvo o desmontó mientras getUserMedia estaba pendiente
+        if (!mountedRef.current || sessionGenRef.current !== myGen) {
+          for (const track of stream.getTracks()) {
+            track.stop();
+          }
+          return false;
+        }
+
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         const ctx = new AudioCtx();
         if (ctx.state === 'suspended') {
           await ctx.resume();
         }
+
+        if (!mountedRef.current || sessionGenRef.current !== myGen) {
+          for (const track of stream.getTracks()) {
+            track.stop();
+          }
+          ctx.close().catch(() => {});
+          return false;
+        }
+
         const source = ctx.createMediaStreamSource(stream);
         const processor = ctx.createScriptProcessor(4096, 1, 1);
 
@@ -212,6 +248,7 @@ export default function useHandsFreeVad({ onTranscript, onBargeIn }) {
         setStatus(targetMode === 'handsfree' ? 'listening' : 'speaking');
 
         processor.onaudioprocess = (event) => {
+          if (sessionGenRef.current !== myGen) return;
           const input = event.inputBuffer.getChannelData(0);
           const copy = new Float32Array(input.length);
           copy.set(input);
@@ -264,7 +301,7 @@ export default function useHandsFreeVad({ onTranscript, onBargeIn }) {
             speakingRef.current = false;
             speechAccumMsRef.current = 0;
             silenceAccumMsRef.current = 0;
-            sendChunksForTranscription(finalized);
+            sendChunksForTranscription(finalized, 'handsfree', myGen);
           }
         };
 
@@ -272,11 +309,15 @@ export default function useHandsFreeVad({ onTranscript, onBargeIn }) {
         processor.connect(ctx.destination);
         return true;
       } catch (err) {
-        teardownAudio();
-        modeRef.current = 'none';
-        setMode('none');
-        setError(err?.message || 'No se pudo abrir el micrófono.');
-        setStatus('error');
+        if (sessionGenRef.current === myGen) {
+          teardownAudio();
+          modeRef.current = 'none';
+          if (mountedRef.current) {
+            setMode('none');
+            setError(err?.message || 'No se pudo abrir el micrófono.');
+            setStatus('error');
+          }
+        }
         return false;
       }
     },
@@ -289,6 +330,7 @@ export default function useHandsFreeVad({ onTranscript, onBargeIn }) {
   }, [openMic]);
 
   const stopHandsFree = useCallback(() => {
+    sessionGenRef.current += 1;
     modeRef.current = 'none';
     setMode('none');
     teardownAudio();
@@ -301,19 +343,24 @@ export default function useHandsFreeVad({ onTranscript, onBargeIn }) {
   }, [openMic]);
 
   const stopPushToTalk = useCallback(async () => {
+    const activeGen = sessionGenRef.current;
     const chunks = captureChunksRef.current;
+    sessionGenRef.current += 1;
     modeRef.current = 'none';
     setMode('none');
     teardownAudio();
     if (chunks.length > 0) {
-      await sendChunksForTranscription(chunks);
+      await sendChunksForTranscription(chunks, 'ptt', activeGen);
     } else {
       setStatus('idle');
     }
   }, [sendChunksForTranscription, teardownAudio]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      sessionGenRef.current += 1;
       modeRef.current = 'none';
       teardownAudio();
     };

@@ -1,7 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import PrivateRoutes from './PrivateRoutes.jsx';
 import ConfirmCard from '../components/ui/ConfirmCard.jsx';
+import SkillsPage from '../pages/skills/SkillsPage.jsx';
+import SettingsPage from '../pages/settings/SettingsPage.jsx';
+import { AlfredProvider } from '../context/AlfredContext.jsx';
 import { TOKEN_STORAGE_KEY } from '../services/alfredApi.js';
 
 function setHostname(hostname) {
@@ -75,6 +78,89 @@ describe('PrivateRoutes', () => {
     );
   });
 
+  it('en origen remoto falla CERRADO ante error de red / no-403 y permite reintentar o cambiar token', async () => {
+    setHostname('alfred.tailnet.ts.net');
+    window.localStorage.setItem(TOKEN_STORAGE_KEY, 'tok-red');
+    globalThis.fetch = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Fallo de red'))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true }),
+      });
+
+    render(
+      <PrivateRoutes>
+        <div>Contenido de ChatPage</div>
+      </PrivateRoutes>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /reintentar/i })).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /cambiar token/i })).toBeInTheDocument();
+    expect(screen.queryByText('Contenido de ChatPage')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /reintentar/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Contenido de ChatPage')).toBeInTheDocument();
+    });
+  });
+
+  it('en origen remoto al pulsar Cambiar token borra token y muestra pantalla de emparejamiento', async () => {
+    setHostname('alfred.tailnet.ts.net');
+    window.localStorage.setItem(TOKEN_STORAGE_KEY, 'tok-viejo');
+    globalThis.fetch = vi.fn().mockRejectedValueOnce(new Error('Timeout'));
+
+    render(
+      <PrivateRoutes>
+        <div>Contenido de ChatPage</div>
+      </PrivateRoutes>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /cambiar token/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /cambiar token/i }));
+
+    expect(window.localStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull();
+    expect(screen.getByRole('heading', { name: /emparejar/i })).toBeInTheDocument();
+    expect(screen.queryByText('Contenido de ChatPage')).not.toBeInTheDocument();
+  });
+
+  it('reacciona al evento alfred-token-changed cuando se elimina el token en remoto', async () => {
+    setHostname('alfred.tailnet.ts.net');
+    window.localStorage.setItem(TOKEN_STORAGE_KEY, 'tok-activo');
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true }),
+    });
+
+    render(
+      <PrivateRoutes>
+        <div>Contenido de ChatPage</div>
+      </PrivateRoutes>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Contenido de ChatPage')).toBeInTheDocument();
+    });
+
+    act(() => {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+      window.dispatchEvent(new Event('alfred-token-changed'));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /emparejar/i })).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Contenido de ChatPage')).not.toBeInTheDocument();
+  });
+
   it('en origen remoto al enviar token en el formulario verifica y guarda antes de mostrar hijos', async () => {
     setHostname('alfred.tailnet.ts.net');
     globalThis.fetch = vi.fn().mockResolvedValue({
@@ -130,6 +216,10 @@ describe('PrivateRoutes', () => {
 });
 
 describe('ConfirmCard', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('renderiza botones accesibles Sí y Cancelar y ejecuta callbacks con el action_id', () => {
     const onConfirm = vi.fn();
     const onCancel = vi.fn();
@@ -165,5 +255,151 @@ describe('ConfirmCard', () => {
     fireEvent.click(cancelBtn);
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(onCancel).toHaveBeenCalledWith(action);
+  });
+
+  it('calcula el tiempo restante usando fecha límite (deadline) y deshabilita Sí al expirar', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-29T00:00:00Z'));
+
+    render(
+      <ConfirmCard
+        action={{ id: 'act-ttl', description: 'Acción temporal' }}
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+        ttlSeconds={120}
+      />
+    );
+
+    act(() => {
+      vi.setSystemTime(new Date('2026-12-29T00:02:01Z'));
+      vi.advanceTimersByTime(1000);
+    });
+
+    expect(screen.getByText('Expirada')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Sí' })).toBeDisabled();
+  });
+});
+
+describe('Confirmaciones destructivas en dos pasos', () => {
+  it('SkillsPage exige confirmar antes de eliminar una skill', async () => {
+    const deleteCalls = [];
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      if (opts.method === 'DELETE') {
+        deleteCalls.push(url);
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ deleted: true }),
+        });
+      }
+      if (String(url).includes('/skills')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              name: 'Resumen diario',
+              slug: 'resumen-diario',
+              origin: 'Usuario',
+              purpose: 'Resume notas',
+              when_to_use: 'Cada mañana',
+              status: 'disponible',
+            },
+          ],
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => [],
+      });
+    });
+
+    render(<SkillsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Resumen diario')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Eliminar' }));
+    expect(deleteCalls).toHaveLength(0);
+    expect(screen.getByRole('button', { name: 'Confirmar eliminación' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+    expect(deleteCalls).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Eliminar' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirmar eliminación' }));
+
+    await waitFor(() => {
+      expect(deleteCalls).toHaveLength(1);
+    });
+  });
+
+  it('SettingsPage exige confirmar antes de quitar una llave guardada', async () => {
+    const saveCalls = [];
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      if (opts.method === 'POST' && String(url).includes('/keys')) {
+        saveCalls.push(JSON.parse(opts.body));
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            keys: [{ key: 'OPENROUTER_API_KEY', masked: '', configured: false }],
+            gmail_configured: false,
+            calendar_configured: false,
+            providers: [],
+          }),
+        });
+      }
+      if (String(url).includes('/keys')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            keys: [{ key: 'OPENROUTER_API_KEY', masked: 'sk-***1234', configured: true }],
+            gmail_configured: false,
+            calendar_configured: false,
+            providers: ['openrouter'],
+          }),
+        });
+      }
+      if (String(url).includes('/health')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'ok', vault_exists: true, vault_note_count: 1 }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ stt: { parakeet_installed: false, vad_installed: false }, tts: { enabled: true } }),
+      });
+    });
+
+    render(
+      <AlfredProvider>
+        <SettingsPage />
+      </AlfredProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Quitar' })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Quitar' }));
+    expect(saveCalls).toHaveLength(0);
+    expect(screen.getByRole('button', { name: 'Confirmar' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+    expect(saveCalls).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Quitar' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirmar' }));
+
+    await waitFor(() => {
+      expect(saveCalls).toEqual([{ keys: { OPENROUTER_API_KEY: '' } }]);
+    });
   });
 });

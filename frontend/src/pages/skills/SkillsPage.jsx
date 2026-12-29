@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   createPlugin,
   createSkill,
@@ -14,6 +14,12 @@ import {
   updateSkill,
   updateSource,
 } from '../../services/alfredApi.js';
+
+const TABS = [
+  { id: 'skills', label: 'Skills' },
+  { id: 'plugins', label: 'Plugins' },
+  { id: 'sources', label: 'Fuentes' },
+];
 
 const EMPTY_SKILL = {
   name: '',
@@ -46,8 +52,12 @@ export default function SkillsPage() {
   const [skills, setSkills] = useState([]);
   const [plugins, setPlugins] = useState([]);
   const [sources, setSources] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+
+  const [pendingDelete, setPendingDelete] = useState(null); // { type, id, label }
 
   const [skillForm, setSkillForm] = useState(EMPTY_SKILL);
   const [pluginForm, setPluginForm] = useState(EMPTY_PLUGIN);
@@ -57,7 +67,10 @@ export default function SkillsPage() {
   const [queryResults, setQueryResults] = useState({});
   const [queryBusyId, setQueryBusyId] = useState('');
 
+  const tabRefs = useRef({});
+
   const loadAll = useCallback(async () => {
+    setLoading(true);
     setError('');
     try {
       const [sk, pl, sr] = await Promise.all([
@@ -70,6 +83,8 @@ export default function SkillsPage() {
       setSources(Array.isArray(sr) ? sr : []);
     } catch (err) {
       setError(err?.message || 'No se pudo cargar el catálogo.');
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -77,8 +92,37 @@ export default function SkillsPage() {
     loadAll();
   }, [loadAll]);
 
+  const countFor = (tabId) => {
+    if (tabId === 'skills') return skills.length;
+    if (tabId === 'plugins') return plugins.length;
+    return sources.length;
+  };
+
+  const handleTabKeyDown = (event, index) => {
+    let nextIndex = -1;
+    if (event.key === 'ArrowRight') {
+      nextIndex = (index + 1) % TABS.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (index - 1 + TABS.length) % TABS.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = TABS.length - 1;
+    }
+
+    if (nextIndex !== -1) {
+      event.preventDefault();
+      const target = TABS[nextIndex].id;
+      setTab(target);
+      setPendingDelete(null);
+      tabRefs.current[target]?.focus();
+    }
+  };
+
   const handleAddSkill = async (event) => {
     event.preventDefault();
+    if (saving) return;
+    setSaving(true);
     setError('');
     setNotice('');
     try {
@@ -88,6 +132,8 @@ export default function SkillsPage() {
       await loadAll();
     } catch (err) {
       setError(err?.message || 'No se pudo crear la skill.');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -101,18 +147,36 @@ export default function SkillsPage() {
     }
   };
 
-  const handleDeleteSkill = async (skill) => {
+  const confirmDelete = async () => {
+    if (!pendingDelete) return;
+    const { type, id, label } = pendingDelete;
+    setSaving(true);
+    setError('');
+    setNotice('');
     try {
-      await deleteSkill(skill.slug || skill.name);
-      setNotice(`Skill "${skill.name}" eliminada.`);
+      if (type === 'skill') {
+        await deleteSkill(id);
+        setNotice(`Skill "${label}" eliminada.`);
+      } else if (type === 'plugin') {
+        await deletePlugin(id);
+        setNotice(`Plugin "${label}" eliminado.`);
+      } else if (type === 'source') {
+        await deleteSource(id);
+        setNotice(`Fuente "${label}" eliminada.`);
+      }
+      setPendingDelete(null);
       await loadAll();
     } catch (err) {
-      setError(err?.message || 'No se pudo eliminar la skill.');
+      setError(err?.message || `No se pudo eliminar "${label}".`);
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleAddPlugin = async (event) => {
     event.preventDefault();
+    if (saving) return;
+    setSaving(true);
     setError('');
     setNotice('');
     try {
@@ -122,6 +186,8 @@ export default function SkillsPage() {
       await loadAll();
     } catch (err) {
       setError(err?.message || 'No se pudo crear el plugin.');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -134,18 +200,10 @@ export default function SkillsPage() {
     }
   };
 
-  const handleDeletePlugin = async (plugin) => {
-    try {
-      await deletePlugin(plugin.id);
-      setNotice(`Plugin "${plugin.name}" eliminado.`);
-      await loadAll();
-    } catch (err) {
-      setError(err?.message || 'No se pudo eliminar el plugin.');
-    }
-  };
-
   const handleAddSource = async (event) => {
     event.preventDefault();
+    if (saving) return;
+    setSaving(true);
     setError('');
     setNotice('');
     try {
@@ -155,6 +213,8 @@ export default function SkillsPage() {
       await loadAll();
     } catch (err) {
       setError(err?.message || 'No se pudo agregar la fuente.');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -164,16 +224,6 @@ export default function SkillsPage() {
       await loadAll();
     } catch (err) {
       setError(err?.message || 'No se pudo actualizar la fuente.');
-    }
-  };
-
-  const handleDeleteSource = async (source) => {
-    try {
-      await deleteSource(source.id);
-      setNotice(`Fuente "${source.name}" eliminada.`);
-      await loadAll();
-    } catch (err) {
-      setError(err?.message || 'No se pudo eliminar la fuente.');
     }
   };
 
@@ -193,6 +243,43 @@ export default function SkillsPage() {
     }
   };
 
+  const renderDeleteControls = (type, id, label) => {
+    const isPending = pendingDelete?.type === type && pendingDelete?.id === id;
+    if (isPending) {
+      return (
+        <div className="inline-confirm" role="group" aria-label={`Confirmar eliminación de ${label}`}>
+          <span className="inline-confirm-text">¿Eliminar &ldquo;{label}&rdquo;?</span>
+          <button
+            type="button"
+            className="btn btn-compact btn-danger"
+            disabled={saving}
+            onClick={confirmDelete}
+          >
+            Confirmar eliminación
+          </button>
+          <button
+            type="button"
+            className="btn btn-compact"
+            disabled={saving}
+            onClick={() => setPendingDelete(null)}
+          >
+            Cancelar
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        className="btn btn-compact btn-danger"
+        onClick={() => setPendingDelete({ type, id, label })}
+      >
+        Eliminar
+      </button>
+    );
+  };
+
   return (
     <div className="page-frame">
       <header className="page-header">
@@ -205,33 +292,31 @@ export default function SkillsPage() {
       </header>
 
       <div className="tabs-row" role="tablist" aria-label="Categorías">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'skills'}
-          className={`tab-btn${tab === 'skills' ? ' active' : ''}`}
-          onClick={() => setTab('skills')}
-        >
-          Skills ({skills.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'plugins'}
-          className={`tab-btn${tab === 'plugins' ? ' active' : ''}`}
-          onClick={() => setTab('plugins')}
-        >
-          Plugins ({plugins.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'sources'}
-          className={`tab-btn${tab === 'sources' ? ' active' : ''}`}
-          onClick={() => setTab('sources')}
-        >
-          Fuentes ({sources.length})
-        </button>
+        {TABS.map((item, idx) => {
+          const selected = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              ref={(el) => {
+                tabRefs.current[item.id] = el;
+              }}
+              id={`tab-${item.id}`}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              aria-controls={`panel-${item.id}`}
+              tabIndex={selected ? 0 : -1}
+              className={`tab-btn${selected ? ' active' : ''}`}
+              onClick={() => {
+                setTab(item.id);
+                setPendingDelete(null);
+              }}
+              onKeyDown={(e) => handleTabKeyDown(e, idx)}
+            >
+              {item.label} ({countFor(item.id)})
+            </button>
+          );
+        })}
       </div>
 
       {error && (
@@ -246,7 +331,7 @@ export default function SkillsPage() {
       )}
 
       {tab === 'skills' && (
-        <>
+        <div id="panel-skills" role="tabpanel" aria-labelledby="tab-skills" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-5)' }}>
           <section className="section-block">
             <h2 className="section-title">Agregar skill</h2>
             <form onSubmit={handleAddSkill} className="field">
@@ -283,45 +368,50 @@ export default function SkillsPage() {
                 <textarea id="sk-instr" className="textarea" value={skillForm.instructions} onChange={(e) => setSkillForm({ ...skillForm, instructions: e.target.value })} />
               </div>
               <div>
-                <button type="submit" className="btn btn-primary">Guardar skill</button>
+                <button type="submit" className="btn btn-primary" disabled={saving}>
+                  {saving ? 'Guardando...' : 'Guardar skill'}
+                </button>
               </div>
             </form>
           </section>
 
           <section className="section-block">
             <h2 className="section-title">Catálogo actual</h2>
-            {skills.length === 0 ? (
+            {loading ? (
+              <p className="section-desc" aria-live="polite">Cargando catálogo...</p>
+            ) : skills.length === 0 ? (
               <p className="section-desc">Aún no hay skills registradas.</p>
             ) : (
               <div className="item-list">
-                {skills.map((skill) => (
-                  <article key={skill.slug || skill.name} className="item-row">
-                    <div className="item-head">
-                      <h3 className="item-name">{skill.name}</h3>
-                      <span className={`state-tag ${skill.status === 'activa' ? 'ok' : ''}`}>
-                        {skill.status}
-                      </span>
-                    </div>
-                    <p className="item-meta">{skill.purpose}</p>
-                    <p className="item-meta">Origen: {skill.origin} | Uso: {skill.when_to_use}</p>
-                    <div className="item-actions">
-                      <button type="button" className="btn btn-compact" onClick={() => handleToggleSkill(skill)}>
-                        {skill.status === 'activa' ? 'Pausar' : 'Activar'}
-                      </button>
-                      <button type="button" className="btn btn-compact btn-danger" onClick={() => handleDeleteSkill(skill)}>
-                        Eliminar
-                      </button>
-                    </div>
-                  </article>
-                ))}
+                {skills.map((skill) => {
+                  const id = skill.slug || skill.name;
+                  return (
+                    <article key={id} className="item-row">
+                      <div className="item-head">
+                        <h3 className="item-name">{skill.name}</h3>
+                        <span className={`state-tag ${skill.status === 'activa' ? 'ok' : ''}`}>
+                          {skill.status}
+                        </span>
+                      </div>
+                      <p className="item-meta">{skill.purpose}</p>
+                      <p className="item-meta">Origen: {skill.origin} | Uso: {skill.when_to_use}</p>
+                      <div className="item-actions">
+                        <button type="button" className="btn btn-compact" onClick={() => handleToggleSkill(skill)}>
+                          {skill.status === 'activa' ? 'Pausar' : 'Activar'}
+                        </button>
+                        {renderDeleteControls('skill', id, skill.name)}
+                      </div>
+                    </article>
+                  );
+                })}
               </div>
             )}
           </section>
-        </>
+        </div>
       )}
 
       {tab === 'plugins' && (
-        <>
+        <div id="panel-plugins" role="tabpanel" aria-labelledby="tab-plugins" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-5)' }}>
           <section className="section-block">
             <h2 className="section-title">Registrar plugin</h2>
             <form onSubmit={handleAddPlugin} className="field">
@@ -349,14 +439,18 @@ export default function SkillsPage() {
                 <input id="pl-desc" className="input" value={pluginForm.description} onChange={(e) => setPluginForm({ ...pluginForm, description: e.target.value })} />
               </div>
               <div>
-                <button type="submit" className="btn btn-primary">Guardar plugin</button>
+                <button type="submit" className="btn btn-primary" disabled={saving}>
+                  {saving ? 'Guardando...' : 'Guardar plugin'}
+                </button>
               </div>
             </form>
           </section>
 
           <section className="section-block">
             <h2 className="section-title">Plugins registrados</h2>
-            {plugins.length === 0 ? (
+            {loading ? (
+              <p className="section-desc" aria-live="polite">Cargando plugins...</p>
+            ) : plugins.length === 0 ? (
               <p className="section-desc">No hay plugins registrados.</p>
             ) : (
               <div className="item-list">
@@ -374,20 +468,18 @@ export default function SkillsPage() {
                       <button type="button" className="btn btn-compact" onClick={() => handleTogglePlugin(plugin)}>
                         {plugin.enabled ? 'Deshabilitar' : 'Habilitar'}
                       </button>
-                      <button type="button" className="btn btn-compact btn-danger" onClick={() => handleDeletePlugin(plugin)}>
-                        Eliminar
-                      </button>
+                      {renderDeleteControls('plugin', plugin.id, plugin.name)}
                     </div>
                   </article>
                 ))}
               </div>
             )}
           </section>
-        </>
+        </div>
       )}
 
       {tab === 'sources' && (
-        <>
+        <div id="panel-sources" role="tabpanel" aria-labelledby="tab-sources" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-5)' }}>
           <section className="section-block">
             <h2 className="section-title">Agregar fuente o API</h2>
             <form onSubmit={handleAddSource} className="field">
@@ -436,14 +528,18 @@ export default function SkillsPage() {
                 </div>
               )}
               <div>
-                <button type="submit" className="btn btn-primary">Guardar fuente</button>
+                <button type="submit" className="btn btn-primary" disabled={saving}>
+                  {saving ? 'Guardando...' : 'Guardar fuente'}
+                </button>
               </div>
             </form>
           </section>
 
           <section className="section-block">
             <h2 className="section-title">Fuentes conectadas</h2>
-            {sources.length === 0 ? (
+            {loading ? (
+              <p className="section-desc" aria-live="polite">Cargando fuentes...</p>
+            ) : sources.length === 0 ? (
               <p className="section-desc">No hay fuentes conectadas.</p>
             ) : (
               <div className="item-list">
@@ -466,9 +562,7 @@ export default function SkillsPage() {
                         <button type="button" className="btn btn-compact" onClick={() => handleToggleSource(src)}>
                           {src.enabled ? 'Deshabilitar' : 'Habilitar'}
                         </button>
-                        <button type="button" className="btn btn-compact btn-danger" onClick={() => handleDeleteSource(src)}>
-                          Eliminar
-                        </button>
+                        {renderDeleteControls('source', src.id, src.name)}
                       </div>
 
                       <div className="query-box">
@@ -509,7 +603,7 @@ export default function SkillsPage() {
               </div>
             )}
           </section>
-        </>
+        </div>
       )}
     </div>
   );

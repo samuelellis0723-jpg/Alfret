@@ -1,5 +1,9 @@
 import { useEffect, useId, useState } from 'react';
 
+function computeRemaining(deadlineMs) {
+  return Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
+}
+
 export default function ConfirmCard({
   action,
   onConfirm,
@@ -9,20 +13,28 @@ export default function ConfirmCard({
 }) {
   const titleId = useId();
   const descId = useId();
-  const [remaining, setRemaining] = useState(ttlSeconds);
+  const [deadlineMs, setDeadlineMs] = useState(() => Date.now() + ttlSeconds * 1000);
+  const [remaining, setRemaining] = useState(() => Math.max(0, ttlSeconds));
 
   useEffect(() => {
-    setRemaining(ttlSeconds);
+    const nextDeadline = Date.now() + ttlSeconds * 1000;
+    setDeadlineMs(nextDeadline);
+    setRemaining(computeRemaining(nextDeadline));
+
     if (ttlSeconds <= 0) return undefined;
     const timer = window.setInterval(() => {
-      setRemaining((prev) => (prev > 0 ? prev - 1 : 0));
+      const left = computeRemaining(nextDeadline);
+      setRemaining(left);
+      if (left <= 0) {
+        window.clearInterval(timer);
+      }
     }, 1000);
     return () => window.clearInterval(timer);
   }, [action?.id, ttlSeconds]);
 
   if (!action) return null;
 
-  const expired = remaining <= 0;
+  const expired = remaining <= 0 || Date.now() >= deadlineMs;
 
   return (
     <section

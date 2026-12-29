@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   checkAuth,
   clearStoredToken,
@@ -16,6 +16,49 @@ export default function PrivateRoutes({ children }) {
   const [inputToken, setInputToken] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const checkGenRef = useRef(0);
+
+  const verifyStoredToken = useCallback(() => {
+    if (isLocalOrigin()) {
+      setError('');
+      setStatus('authorized');
+      return;
+    }
+
+    const saved = getStoredToken();
+    if (!saved) {
+      checkGenRef.current += 1;
+      setStatus('needs_token');
+      return;
+    }
+
+    const gen = ++checkGenRef.current;
+    setStatus('checking');
+    setError('');
+
+    checkAuth(saved)
+      .then(() => {
+        if (checkGenRef.current === gen) {
+          setError('');
+          setStatus('authorized');
+        }
+      })
+      .catch((err) => {
+        if (checkGenRef.current !== gen) return;
+        if (err?.status === 403 || err?.requiresToken) {
+          clearStoredToken();
+          setError('El token guardado fue rechazado. Ingresa uno vigente.');
+          setStatus('needs_token');
+        } else {
+          // Fail closed: nunca montar rutas protegidas sin verificar acceso remoto
+          setError(
+            err?.message ||
+              'No se pudo verificar el acceso remoto con el servidor de Alfred.'
+          );
+          setStatus('error');
+        }
+      });
+  }, []);
 
   useEffect(() => {
     if (local) {
@@ -23,37 +66,19 @@ export default function PrivateRoutes({ children }) {
       return undefined;
     }
 
-    const saved = getStoredToken();
-    if (!saved) {
-      setStatus('needs_token');
-      return undefined;
-    }
+    verifyStoredToken();
 
-    let cancelled = false;
-    setStatus('checking');
-    checkAuth(saved)
-      .then(() => {
-        if (!cancelled) {
-          setError('');
-          setStatus('authorized');
-        }
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        if (err?.status === 403 || err?.requiresToken) {
-          clearStoredToken();
-          setError('El token guardado fue rechazado. Ingresa uno vigente.');
-          setStatus('needs_token');
-        } else {
-          // Permitir abrir caché local si el servidor no responde momentáneamente
-          setStatus('authorized');
-        }
-      });
-
-    return () => {
-      cancelled = true;
+    const onTokenChanged = () => {
+      verifyStoredToken();
     };
-  }, [local]);
+    window.addEventListener('alfred-token-changed', onTokenChanged);
+    window.addEventListener('storage', onTokenChanged);
+    return () => {
+      checkGenRef.current += 1;
+      window.removeEventListener('alfred-token-changed', onTokenChanged);
+      window.removeEventListener('storage', onTokenChanged);
+    };
+  }, [local, verifyStoredToken]);
 
   const handleSubmit = async (event) => {
     event.preventDefault();
@@ -81,6 +106,14 @@ export default function PrivateRoutes({ children }) {
     }
   };
 
+  const handleSwitchToken = () => {
+    checkGenRef.current += 1;
+    clearStoredToken();
+    setError('');
+    setInputToken('');
+    setStatus('needs_token');
+  };
+
   if (status === 'authorized') {
     return children;
   }
@@ -93,6 +126,41 @@ export default function PrivateRoutes({ children }) {
           <p className="section-desc">
             Comprobando tu token de acceso remoto con el servidor de Alfred.
           </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (status === 'error') {
+    return (
+      <div className="pairing-shell">
+        <div className="pairing-panel" role="alert">
+          <h1 className="pairing-title">Sin verificación remota</h1>
+          <p className="section-desc">
+            No se mostró la aplicación porque no fue posible comprobar tu sesión
+            remota con el servidor.
+          </p>
+          {error && (
+            <div className="banner banner-err">
+              <span>{error}</span>
+            </div>
+          )}
+          <div className="pairing-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={verifyStoredToken}
+            >
+              Reintentar
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={handleSwitchToken}
+            >
+              Cambiar token
+            </button>
+          </div>
         </div>
       </div>
     );

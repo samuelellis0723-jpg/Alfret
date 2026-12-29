@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import ConfirmCard from '../../components/ui/ConfirmCard.jsx';
 import {
   confirmAction,
@@ -36,7 +36,9 @@ export default function BrainPage() {
   const [vaultStatus, setVaultStatus] = useState(null);
   const [selectedPath, setSelectedPath] = useState('');
   const [noteContent, setNoteContent] = useState('');
+  const [loadingNote, setLoadingNote] = useState(false);
   const [loading, setLoading] = useState(true);
+  const noteReqRef = useRef(0);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -66,14 +68,25 @@ export default function BrainPage() {
   }, [loadTree]);
 
   const openNote = async (path) => {
+    const reqId = ++noteReqRef.current;
     setSelectedPath(path);
+    setNoteContent('');
+    setLoadingNote(true);
     setError('');
     try {
       const note = await readBrainNote(path);
-      setNoteContent(note?.content || '');
+      if (noteReqRef.current === reqId) {
+        setNoteContent(note?.content || '');
+      }
     } catch (err) {
-      setNoteContent('');
-      setError(err?.message || `No se pudo leer ${path}.`);
+      if (noteReqRef.current === reqId) {
+        setNoteContent('');
+        setError(err?.message || `No se pudo leer ${path}.`);
+      }
+    } finally {
+      if (noteReqRef.current === reqId) {
+        setLoadingNote(false);
+      }
     }
   };
 
@@ -275,6 +288,10 @@ export default function BrainPage() {
             {!selectedPath ? (
               <p className="section-desc">
                 Selecciona una nota del árbol izquierdo para leer su contenido y metadatos.
+              </p>
+            ) : loadingNote ? (
+              <p className="section-desc" aria-live="polite">
+                Cargando nota...
               </p>
             ) : (
               <>

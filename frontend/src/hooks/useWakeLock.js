@@ -6,18 +6,22 @@ export default function useWakeLock() {
   const [error, setError] = useState('');
   const sentinelRef = useRef(null);
   const wantedRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const release = useCallback(async () => {
     wantedRef.current = false;
     if (sentinelRef.current) {
+      const sentinel = sentinelRef.current;
+      sentinelRef.current = null;
       try {
-        await sentinelRef.current.release();
+        await sentinel.release();
       } catch {
         // Ignorar error al liberar bloqueo
       }
-      sentinelRef.current = null;
     }
-    setActive(false);
+    if (mountedRef.current) {
+      setActive(false);
+    }
   }, []);
 
   const acquire = useCallback(async () => {
@@ -29,18 +33,26 @@ export default function useWakeLock() {
     setError('');
     try {
       const sentinel = await navigator.wakeLock.request('screen');
+      if (!mountedRef.current || !wantedRef.current) {
+        sentinel.release().catch(() => {});
+        return false;
+      }
       sentinelRef.current = sentinel;
       setActive(true);
       sentinel.addEventListener('release', () => {
         if (sentinelRef.current === sentinel) {
           sentinelRef.current = null;
-          setActive(false);
+          if (mountedRef.current) {
+            setActive(false);
+          }
         }
       });
       return true;
     } catch (err) {
-      setError(err?.message || 'No se pudo mantener la pantalla encendida.');
-      setActive(false);
+      if (mountedRef.current) {
+        setError(err?.message || 'No se pudo mantener la pantalla encendida.');
+        setActive(false);
+      }
       return false;
     }
   }, [supported]);
@@ -53,6 +65,7 @@ export default function useWakeLock() {
   }, [acquire, active, release]);
 
   useEffect(() => {
+    mountedRef.current = true;
     const onVisibility = () => {
       if (document.visibilityState === 'visible' && wantedRef.current && !sentinelRef.current) {
         acquire();
@@ -60,6 +73,7 @@ export default function useWakeLock() {
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      mountedRef.current = false;
       document.removeEventListener('visibilitychange', onVisibility);
       release();
     };

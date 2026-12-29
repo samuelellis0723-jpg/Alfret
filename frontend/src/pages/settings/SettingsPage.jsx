@@ -32,21 +32,28 @@ const OPTIONAL_FIELDS = [
 export default function SettingsPage() {
   const { voiceStatus, refreshStatus } = useAlfred();
   const [summary, setSummary] = useState(null);
+  const [loadingKeys, setLoadingKeys] = useState(true);
   const [drafts, setDrafts] = useState({});
+  const [pendingClearKey, setPendingClearKey] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
   const [pairingInput, setPairingInput] = useState(() => getStoredToken());
-  const [pairingStatus, setPairingStatus] = useState('');
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [pairingError, setPairingError] = useState('');
+  const [pairingNotice, setPairingNotice] = useState('');
 
   const loadKeys = useCallback(async () => {
+    setLoadingKeys(true);
     setError('');
     try {
       const data = await getKeys();
       setSummary(data);
     } catch (err) {
       setError(err?.message || 'No se pudo leer el estado de las llaves.');
+    } finally {
+      setLoadingKeys(false);
     }
   }, []);
 
@@ -63,6 +70,8 @@ export default function SettingsPage() {
 
   const handleSave = async (event) => {
     event.preventDefault();
+    if (saving) return;
+
     const payload = {};
     for (const [k, v] of Object.entries(drafts)) {
       const trimmed = String(v).trim();
@@ -92,13 +101,14 @@ export default function SettingsPage() {
     }
   };
 
-  const handleClearKey = async (keyName) => {
+  const handleConfirmClearKey = async (keyName) => {
     setSaving(true);
     setError('');
     setNotice('');
     try {
       const updated = await saveKeys({ [keyName]: '' });
       setSummary(updated);
+      setPendingClearKey('');
       setDrafts((prev) => {
         const next = { ...prev };
         delete next[keyName];
@@ -115,36 +125,53 @@ export default function SettingsPage() {
 
   const handleSavePairing = async (event) => {
     event.preventDefault();
+    if (pairingBusy) return;
+
     const candidate = pairingInput.trim();
-    setPairingStatus('');
+    setPairingError('');
+    setPairingNotice('');
+
     if (!candidate) {
       clearStoredToken();
-      setPairingStatus('Token local eliminado de este dispositivo.');
+      window.dispatchEvent(new Event('alfred-token-changed'));
+      setPairingNotice('Token local eliminado de este dispositivo.');
       return;
     }
+
+    setPairingBusy(true);
     try {
       await checkAuth(candidate);
       setStoredToken(candidate);
-      setPairingStatus('Token verificado y guardado en este navegador.');
+      window.dispatchEvent(new Event('alfred-token-changed'));
+      setPairingNotice('Token verificado y guardado en este navegador.');
+      refreshStatus();
     } catch (err) {
-      setPairingStatus(
+      setPairingError(
         err?.status === 403
           ? 'El servidor rechazó ese token.'
           : err?.message || 'No se pudo comprobar el token.'
       );
+    } finally {
+      setPairingBusy(false);
     }
   };
 
   const renderFieldRow = ({ key, label, secret, placeholder }) => {
     const info = metaFor(key);
+    const awaitingConfirm = pendingClearKey === key;
+
     return (
       <div className="kv-row" key={key}>
         <div>
           <label htmlFor={`key-${key}`} className="field-label">
             {label}
           </label>
-          <span className={`state-tag ${info.configured ? 'ok' : ''}`}>
-            {info.configured ? info.masked || 'configurado' : 'no configurado'}
+          <span className={`state-tag ${!loadingKeys && info.configured ? 'ok' : ''}`}>
+            {loadingKeys
+              ? 'Cargando...'
+              : info.configured
+                ? info.masked || 'configurado'
+                : 'no configurado'}
           </span>
         </div>
         <div className="key-input-group">
@@ -155,17 +182,42 @@ export default function SettingsPage() {
             autoComplete="off"
             value={drafts[key] || ''}
             onChange={(e) => setDrafts((prev) => ({ ...prev, [key]: e.target.value }))}
-            placeholder={placeholder || (info.configured ? 'Dejar vacío para conservar' : 'Sin configurar')}
+            placeholder={
+              placeholder ||
+              (!loadingKeys && info.configured
+                ? 'Dejar vacío para conservar'
+                : 'Sin configurar')
+            }
           />
-          {info.configured && (
+          {!loadingKeys && info.configured && !awaitingConfirm && (
             <button
               type="button"
               className="btn btn-compact"
               disabled={saving}
-              onClick={() => handleClearKey(key)}
+              onClick={() => setPendingClearKey(key)}
             >
               Quitar
             </button>
+          )}
+          {awaitingConfirm && (
+            <div className="inline-confirm" role="group" aria-label={`Confirmar borrado de ${label}`}>
+              <button
+                type="button"
+                className="btn btn-compact btn-danger"
+                disabled={saving}
+                onClick={() => handleConfirmClearKey(key)}
+              >
+                Confirmar
+              </button>
+              <button
+                type="button"
+                className="btn btn-compact"
+                disabled={saving}
+                onClick={() => setPendingClearKey('')}
+              >
+                Cancelar
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -201,8 +253,13 @@ export default function SettingsPage() {
         <section className="section-block">
           <h2 className="section-title">Proveedores LLM</h2>
           <p className="section-desc">
-            Activos ahora:{' '}
-            {summary?.providers?.length ? summary.providers.join(', ') : 'ninguno configurado'}.
+            {loadingKeys
+              ? 'Consultando proveedores configurados...'
+              : `Activos ahora: ${
+                  summary?.providers?.length
+                    ? summary.providers.join(', ')
+                    : 'ninguno configurado'
+                }.`}
           </p>
           <div className="kv-list">{LLM_FIELDS.map(renderFieldRow)}</div>
         </section>
@@ -210,14 +267,19 @@ export default function SettingsPage() {
         <section className="section-block">
           <h2 className="section-title">Integraciones opcionales (Gmail y calendario)</h2>
           <p className="section-desc">
-            Gmail: {summary?.gmail_configured ? 'configurado' : 'no configurado'} | Calendario ICS:{' '}
-            {summary?.calendar_configured ? 'configurado' : 'no configurado'}.
+            {loadingKeys
+              ? 'Consultando estado...'
+              : `Gmail: ${
+                  summary?.gmail_configured ? 'configurado' : 'no configurado'
+                } | Calendario ICS: ${
+                  summary?.calendar_configured ? 'configurado' : 'no configurado'
+                }.`}
           </p>
           <div className="kv-list">{OPTIONAL_FIELDS.map(renderFieldRow)}</div>
         </section>
 
         <div>
-          <button type="submit" className="btn btn-primary" disabled={saving}>
+          <button type="submit" className="btn btn-primary" disabled={saving || loadingKeys}>
             {saving ? 'Guardando...' : 'Guardar llaves'}
           </button>
         </div>
@@ -266,11 +328,20 @@ export default function SettingsPage() {
             onChange={(e) => setPairingInput(e.target.value)}
             placeholder="ALFRED_ACCESS_TOKEN"
           />
-          <button type="submit" className="btn">
-            Verificar y guardar
+          <button type="submit" className="btn" disabled={pairingBusy}>
+            {pairingBusy ? 'Verificando...' : 'Verificar y guardar'}
           </button>
         </form>
-        {pairingStatus && <p className="field-hint" role="status">{pairingStatus}</p>}
+        {pairingError && (
+          <div className="banner banner-err" role="alert">
+            <span>{pairingError}</span>
+          </div>
+        )}
+        {pairingNotice && (
+          <div className="banner banner-ok" role="status">
+            <span>{pairingNotice}</span>
+          </div>
+        )}
       </section>
     </div>
   );

@@ -84,7 +84,11 @@ export default function useTtsPlayer() {
     [fallbackSpeak, stop]
   );
 
+  const clearError = useCallback(() => {
+    setError('');
+  }, []);
+
   useEffect(() => stop, [stop]);
 
-  return { speak, stop, isSpeaking, error };
+  return { speak, stop, isSpeaking, error, clearError };
 }

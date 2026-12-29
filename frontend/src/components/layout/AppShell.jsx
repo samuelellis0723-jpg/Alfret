@@ -27,6 +27,9 @@ export default function AppShell({ children }) {
 
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#main-content">
+        Saltar al contenido
+      </a>
       <header className="mobile-topbar">
         <div className="brand-row">
           <img src={alfredMark} alt="" className="brand-mark" width="28" height="28" />
@@ -44,7 +47,7 @@ export default function AppShell({ children }) {
           <span className="brand-name">Alfred</span>
         </div>
 
-        <nav className="side-nav">
+        <nav className="side-nav" aria-label="Secciones principales">
           {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
@@ -82,7 +85,9 @@ export default function AppShell({ children }) {
         </div>
       </aside>
 
-      <main className="app-main">{children}</main>
+      <main id="main-content" className="app-main" tabIndex={-1}>
+        {children}
+      </main>
 
       <nav className="mobile-bottomnav" aria-label="Navegación móvil">
         {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (

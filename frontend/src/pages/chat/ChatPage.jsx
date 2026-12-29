@@ -13,9 +13,18 @@ import {
 
 const CONVERSATION_ID = 'default';
 
+function prefersReducedMotion() {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
 export default function ChatPage() {
   const { onboardingPending, setOnboardingPending, refreshStatus } = useAlfred();
   const [messages, setMessages] = useState([]);
+  const [loadingHistory, setLoadingHistory] = useState(true);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState('');
@@ -25,10 +34,11 @@ export default function ChatPage() {
   const [autoSpeak, setAutoSpeak] = useState(false);
 
   const abortRef = useRef(null);
+  const scrollRef = useRef(null);
   const bottomRef = useRef(null);
+  const nearBottomRef = useRef(true);
   const autoSpeakRef = useRef(false);
   const sendMessageRef = useRef(null);
-  const vadRefMode = useRef('none');
 
   const tts = useTtsPlayer();
   const wakeLock = useWakeLock();
@@ -39,6 +49,7 @@ export default function ChatPage() {
 
   useEffect(() => {
     let cancelled = false;
+    setLoadingHistory(true);
     getChatHistory(CONVERSATION_ID)
       .then((res) => {
         if (cancelled) return;
@@ -55,14 +66,30 @@ export default function ChatPage() {
         if (!cancelled && err?.status !== 403) {
           setError(err?.message || 'No se pudo cargar el historial.');
         }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingHistory(false);
+        }
       });
     return () => {
       cancelled = true;
     };
   }, []);
 
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    nearBottomRef.current = distance <= 140;
+  }, []);
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (!nearBottomRef.current) return;
+    bottomRef.current?.scrollIntoView({
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      block: 'end',
+    });
   }, [messages, pendingConfirm, toolStatus]);
 
   const sendMessage = useCallback(
@@ -74,6 +101,7 @@ export default function ChatPage() {
       setError('');
       setToolStatus('');
       setInput('');
+      nearBottomRef.current = true;
 
       const userId = `u-${Date.now()}`;
       const assistantId = `a-${Date.now()}`;
@@ -149,8 +177,8 @@ export default function ChatPage() {
   }, [sendMessage]);
 
   const vad = useHandsFreeVad({
-    onTranscript: (text) => {
-      if (vadRefMode.current === 'handsfree') {
+    onTranscript: (text, originMode) => {
+      if (originMode === 'handsfree') {
         sendMessageRef.current?.(text);
       } else {
         setInput((prev) => (prev ? `${prev} ${text}` : text));
@@ -160,10 +188,6 @@ export default function ChatPage() {
       tts.stop();
     },
   });
-
-  useEffect(() => {
-    vadRefMode.current = vad.mode;
-  }, [vad.mode]);
 
   const handleStopStream = () => {
     abortRef.current?.abort();
@@ -204,6 +228,7 @@ export default function ChatPage() {
   };
 
   const handleKeyDown = (event) => {
+    if (event.nativeEvent?.isComposing) return;
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       sendMessage();
@@ -268,7 +293,7 @@ export default function ChatPage() {
         </div>
       </header>
 
-      <div className="chat-scroll">
+      <div className="chat-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="chat-inner">
           {onboardingPending && (
             <div className="banner banner-brass" role="status">
@@ -279,20 +304,40 @@ export default function ChatPage() {
             </div>
           )}
 
-          {(error || vad.error || tts.error) && (
+          {(error || vad.error) && (
             <div className="banner banner-err" role="alert">
-              <span>{error || vad.error || tts.error}</span>
+              <span>{error || vad.error}</span>
             </div>
           )}
 
-          {messages.length === 0 && !streaming && (
-            <div className="chat-empty">
-              <h2>¿En qué te apoyo ahora?</h2>
-              <p>
-                Puedes escribir o activar el micrófono para consultar tu bóveda,
-                capturar pendientes o revisar el estado de tus herramientas.
-              </p>
+          {tts.error && (
+            <div className="banner banner-brass" role="status">
+              <span>{tts.error}</span>
+              <button
+                type="button"
+                className="btn btn-compact btn-ghost banner-dismiss"
+                onClick={tts.clearError}
+              >
+                Cerrar
+              </button>
             </div>
+          )}
+
+          {loadingHistory ? (
+            <p className="section-desc" aria-live="polite">
+              Cargando conversación...
+            </p>
+          ) : (
+            messages.length === 0 &&
+            !streaming && (
+              <div className="chat-empty">
+                <h2>¿En qué te apoyo ahora?</h2>
+                <p>
+                  Puedes escribir o activar el micrófono para consultar tu bóveda,
+                  capturar pendientes o revisar el estado de tus herramientas.
+                </p>
+              </div>
+            )
           )}
 
           {messages.map((msg) => (

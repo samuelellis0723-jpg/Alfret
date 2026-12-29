@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { resolveStageState } from './alfred-stage-state.js';
+
+export { resolveStageState };
 
 export const MAX_HEAD_YAW = (35 * Math.PI) / 180;
 export const MAX_HEAD_PITCH = (20 * Math.PI) / 180;
@@ -35,22 +38,6 @@ export function clampHeadRotation(yaw, pitch) {
     yaw: clampNumber(yaw, -MAX_HEAD_YAW, MAX_HEAD_YAW),
     pitch: clampNumber(pitch, -MAX_HEAD_PITCH, MAX_HEAD_PITCH),
   };
-}
-
-export function resolveStageState({
-  pendingConfirm,
-  isSpeaking,
-  streaming,
-  toolStatus,
-  vadStatus,
-} = {}) {
-  if (pendingConfirm) return 'confirm';
-  if (isSpeaking) return 'speaking';
-  if (streaming || Boolean(String(toolStatus || '').trim())) return 'thinking';
-  if (vadStatus === 'listening' || vadStatus === 'speaking' || vadStatus === 'transcribing') {
-    return 'listening';
-  }
-  return 'idle';
 }
 
 export function getEmissiveStyle(state = 'idle', timeSec = 0, reducedMotion = false) {
@@ -440,7 +427,6 @@ export default function AlfredStage3D({
   modelUrl = DEFAULT_MODEL_URL,
 }) {
   const containerRef = useRef(null);
-  const canvasRef = useRef(null);
   const [webglAvailable, setWebglAvailable] = useState(hasWebGLGlobal);
 
   const stateRef = useRef(state);
@@ -465,8 +451,11 @@ export default function AlfredStage3D({
   useEffect(() => {
     if (!webglAvailable) return undefined;
     const container = containerRef.current;
-    const canvas = canvasRef.current;
-    if (!container || !canvas) return undefined;
+    if (!container) return undefined;
+
+    const canvas = document.createElement('canvas');
+    canvas.className = 'alfred-stage-canvas';
+    container.appendChild(canvas);
 
     let renderer;
     try {
@@ -477,6 +466,7 @@ export default function AlfredStage3D({
         powerPreference: 'low-power',
       });
     } catch {
+      canvas.remove();
       setWebglAvailable(false);
       return undefined;
     }
@@ -509,6 +499,7 @@ export default function AlfredStage3D({
     scene.add(contactShadow.mesh);
 
     let disposed = false;
+    let contextLost = false;
     let rafId = 0;
     let lastFrameMs = performance.now();
     let elapsedSec = 0;
@@ -522,6 +513,7 @@ export default function AlfredStage3D({
     let currentRoll = 0;
     let mouthLevel = 0;
     let screenAnchor = { headScreenX: 0.635, headScreenY: 0.44 };
+    let containerRect = { left: 0, top: 0, width: 0, height: 0 };
 
     const targetColor = new THREE.Color(EMISSIVE_COLORS.idle);
 
@@ -534,6 +526,12 @@ export default function AlfredStage3D({
     const updateSize = () => {
       if (disposed) return;
       const rect = container.getBoundingClientRect();
+      containerRect = {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      };
       const width = Math.max(1, Math.round(rect.width || window.innerWidth || 1));
       const height = Math.max(1, Math.round(rect.height || window.innerHeight || 1));
       const mobile = isMobileEffective();
@@ -651,7 +649,9 @@ export default function AlfredStage3D({
       }
       rig = collectRigHandles(modelRoot);
       scene.add(rig.root);
-      renderFrame(0.016, true);
+      if (!document.hidden) {
+        renderFrame(0.016, true);
+      }
       startLoop();
     };
 
@@ -660,7 +660,7 @@ export default function AlfredStage3D({
       if (reason === 'resize') {
         updateSize();
       }
-      if (reducedMotion || document.hidden) {
+      if (reducedMotion && !document.hidden) {
         renderFrame(0.016, true);
       }
     };
@@ -683,12 +683,12 @@ export default function AlfredStage3D({
 
     const onPointerMove = (event) => {
       if (disposed || reducedMotion) return;
-      const rect = container.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const anchorX = rect.left + rect.width * screenAnchor.headScreenX;
-      const anchorY = rect.top + rect.height * screenAnchor.headScreenY;
-      const nx = clampNumber((event.clientX - anchorX) / Math.max(rect.width * 0.5, 220), -1, 1);
-      const ny = clampNumber((event.clientY - anchorY) / Math.max(rect.height * 0.5, 220), -1, 1);
+      const { left, top, width, height } = containerRect;
+      if (!width || !height) return;
+      const anchorX = left + width * screenAnchor.headScreenX;
+      const anchorY = top + height * screenAnchor.headScreenY;
+      const nx = clampNumber((event.clientX - anchorX) / Math.max(width * 0.5, 220), -1, 1);
+      const ny = clampNumber((event.clientY - anchorY) / Math.max(height * 0.5, 220), -1, 1);
       const clamped = clampHeadRotation(nx * MAX_HEAD_YAW, ny * MAX_HEAD_PITCH);
       targetYaw = clamped.yaw;
       targetPitch = clamped.pitch;
@@ -711,6 +711,7 @@ export default function AlfredStage3D({
 
     const onContextLost = (event) => {
       event.preventDefault();
+      contextLost = true;
       stopLoop();
       setWebglAvailable(false);
     };
@@ -726,24 +727,28 @@ export default function AlfredStage3D({
         stopLoop();
         targetYaw = 0;
         targetPitch = 0;
-        renderFrame(0.016, true);
-      } else {
+        if (!document.hidden) {
+          renderFrame(0.016, true);
+        }
+      } else if (!document.hidden) {
         renderFrame(0.016, true);
         startLoop();
       }
     };
 
+    const handleResize = () => {
+      updateSize();
+      if (!document.hidden) {
+        renderFrame(0.016, reducedMotion);
+      }
+    };
+
     const resizeObserver =
-      typeof ResizeObserver === 'function'
-        ? new ResizeObserver(() => {
-            updateSize();
-            renderFrame(0.016, reducedMotion);
-          })
-        : null;
+      typeof ResizeObserver === 'function' ? new ResizeObserver(handleResize) : null;
     if (resizeObserver) {
       resizeObserver.observe(container);
     } else {
-      window.addEventListener('resize', updateSize);
+      window.addEventListener('resize', handleResize);
     }
 
     window.addEventListener('pointermove', onPointerMove, { passive: true });
@@ -766,7 +771,7 @@ export default function AlfredStage3D({
       if (resizeObserver) {
         resizeObserver.disconnect();
       } else {
-        window.removeEventListener('resize', updateSize);
+        window.removeEventListener('resize', handleResize);
       }
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('blur', onPointerLeave);
@@ -789,7 +794,11 @@ export default function AlfredStage3D({
       contactShadow.geometry.dispose();
       contactShadow.material.dispose();
       contactShadow.texture.dispose();
+      if (!contextLost && typeof renderer.forceContextLoss === 'function') {
+        renderer.forceContextLoss();
+      }
       renderer.dispose();
+      canvas.remove();
     };
   }, [modelUrl, webglAvailable]);
 
@@ -810,8 +819,6 @@ export default function AlfredStage3D({
       className="alfred-stage-3d"
       data-stage-state={state}
       aria-hidden="true"
-    >
-      <canvas ref={canvasRef} className="alfred-stage-canvas" />
-    </div>
+    />
   );
 }

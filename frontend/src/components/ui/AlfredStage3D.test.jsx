@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import * as THREE from 'three';
+import { resolveStageState as resolveStageStateDirect } from './alfred-stage-state.js';
+import { Stage3DErrorBoundary } from '../../pages/chat/ChatPage.jsx';
 import AlfredStage3D, {
   MAX_HEAD_YAW,
   MAX_HEAD_PITCH,
@@ -105,6 +107,8 @@ describe('AlfredStage3D helpers puros', () => {
 
     expect(resolveStageState({})).toBe('idle');
     expect(resolveStageState()).toBe('idle');
+    expect(resolveStageState({ toolStatus: '   ' })).toBe('idle');
+    expect(resolveStageStateDirect).toBe(resolveStageState);
   });
 
   it('getEmissiveStyle cubre los 5 estados, pulso ámbar en thinking y modo reducedMotion', () => {
@@ -197,5 +201,25 @@ describe('AlfredStage3D degradación sin WebGL en jsdom', () => {
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
     expect(errorSpy).not.toHaveBeenCalled();
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('Stage3DErrorBoundary captura fallos del chunk lazy y renderiza null sin afectar el resto', () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    function FailingStage() {
+      throw new Error('ChunkLoadError');
+    }
+
+    const { container } = render(
+      <div>
+        <Stage3DErrorBoundary>
+          <FailingStage />
+        </Stage3DErrorBoundary>
+        <span>Chat operativo</span>
+      </div>
+    );
+
+    expect(screen.getByText('Chat operativo')).toBeInTheDocument();
+    expect(container.querySelector('.alfred-stage-3d')).not.toBeInTheDocument();
+    expect(errorSpy).toHaveBeenCalled();
   });
 });

@@ -1,5 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import studyBgUrl from '../../assets/images/alfred-study-bg.webp';
+import { resolveStageState } from '../../components/ui/alfred-stage-state.js';
 import ConfirmCard from '../../components/ui/ConfirmCard.jsx';
 import {
   ChevronDownIcon,
@@ -21,6 +22,24 @@ import {
 
 const CONVERSATION_ID = 'default';
 const AlfredStage3D = lazy(() => import('../../components/ui/AlfredStage3D.jsx'));
+
+export class Stage3DErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return null;
+    }
+    return this.props.children;
+  }
+}
 
 function useIsMobileLayout() {
   const [isMobile, setIsMobile] = useState(() => {
@@ -340,17 +359,13 @@ export default function ChatPage() {
 
   const voiceOptionsActive = vad.isHandsFree || autoSpeak;
 
-  const stageState = pendingConfirm
-    ? 'confirm'
-    : tts.isSpeaking
-      ? 'speaking'
-      : streaming || Boolean(toolStatus)
-        ? 'thinking'
-        : vad.status === 'listening' ||
-            vad.status === 'speaking' ||
-            vad.status === 'transcribing'
-          ? 'listening'
-          : 'idle';
+  const stageState = resolveStageState({
+    pendingConfirm,
+    isSpeaking: tts.isSpeaking,
+    streaming,
+    toolStatus,
+    vadStatus: vad.status,
+  });
 
   return (
     <section className="chat-page" aria-label="Conversación con Alfred">
@@ -385,15 +400,17 @@ export default function ChatPage() {
 
       <div
         className="chat-stage"
-        style={{ '--study-bg-image': `url(${studyBgUrl})` }}
+        style={{ '--study-bg-image': `url("${studyBgUrl}")` }}
       >
-        <Suspense fallback={null}>
-          <AlfredStage3D
-            state={stageState}
-            getSpeechLevel={tts.getSpeechLevel}
-            layout={isMobileLayout ? 'mobile' : 'desktop'}
-          />
-        </Suspense>
+        <Stage3DErrorBoundary>
+          <Suspense fallback={null}>
+            <AlfredStage3D
+              state={stageState}
+              getSpeechLevel={tts.getSpeechLevel}
+              layout={isMobileLayout ? 'mobile' : 'desktop'}
+            />
+          </Suspense>
+        </Stage3DErrorBoundary>
         <div className="chat-card">
           <div className="chat-card-header">
             <div className="chat-card-brand">

@@ -5,7 +5,7 @@ import {
   getBrain,
   readBrainNote,
   writeBrainNote,
-} from '../../services/alfredApi.js';
+} from '../../services/alfred-service.js';
 
 function parseFrontmatter(markdown = '') {
   const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);

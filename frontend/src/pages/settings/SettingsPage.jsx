@@ -7,7 +7,7 @@ import {
   getStoredToken,
   saveKeys,
   setStoredToken,
-} from '../../services/alfredApi.js';
+} from '../../services/alfred-service.js';
 
 const LLM_FIELDS = [
   { key: 'OPENROUTER_API_KEY', label: 'OpenRouter API key', secret: true },

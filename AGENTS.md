@@ -1,6 +1,12 @@
 # AGENTS — Contrato del proyecto Alfred
 
-Este repositorio implementa **Alfred** en `/home/panterita/Alfred/alfred` (Fase 1: núcleo Rust, voz Handy/Edge, bóveda y PWA).
+Este repositorio implementa **Alfred** en `/home/panterita/Alfred/alfred` (Fase 1: backend Rust por capas, voz Handy/Edge, bóveda y PWA).
+
+## Estructura del proyecto
+- `frontend/` — PWA en React 19 + Vite 8 (Rolldown/Oxc) + `.jsx` + CSS puro (`src/assets/styles/`, `src/components/`, `src/pages/`, `src/routes/`, `src/services/{api-client.js,alfred-service.js}`, `src/context/`, `src/hooks/`), compilada hacia `backend/static/`.
+- `backend/` — Servidor HTTP/SSE en Rust (`alfred-server`) organizado por capas (`src/config/`, `src/routes/`, `src/controllers/`, `src/services/`, `src/models/`, `src/middlewares/`, `src/app.rs`, `src/main.rs`, `.env.example`).
+- `crates/alfred-core/` — Núcleo compartido (`SecretStore`, `SafetyGuard`, `LlmRouter`, tipos).
+- `crates/alfred-edge/` — Miembro del workspace reservado para el demonio del Moto G31 (Fase 3).
 
 ## Memoria y reglas maestras
 - Contrato universal multi-agente: [AGENTS.md](file:///home/panterita/cerebro-Alfred/AGENTS.md)

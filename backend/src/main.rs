@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use alfred_server::app::{build_app, AppState};
 use alfred_server::config::ServerConfig;
-use alfred_server::{build_app, AppState};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 

@@ -1,3 +1,5 @@
+pub mod database;
+
 use std::env;
 use std::path::PathBuf;
 
@@ -32,7 +34,7 @@ impl ServerConfig {
 
         let static_dir = env::var_os("ALFRED_STATIC_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("crates/alfred-server/static"));
+            .unwrap_or_else(|| PathBuf::from("backend/static"));
 
         Self::with_roots(vault_root, config_dir, bind_addr, static_dir)
     }
@@ -67,7 +69,7 @@ impl Default for ServerConfig {
             PathBuf::from("/home/panterita/cerebro-Alfred"),
             default_config_dir(),
             "127.0.0.1:8787".to_string(),
-            PathBuf::from("crates/alfred-server/static"),
+            PathBuf::from("backend/static"),
         )
     }
 }

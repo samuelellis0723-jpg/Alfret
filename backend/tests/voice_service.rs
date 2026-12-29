@@ -1,11 +1,11 @@
 use std::fs;
 use std::path::Path;
 
-use alfred_server::voice::stt::{
+use alfred_server::services::voice::stt::{
     build_smoothed_vad, decode_to_16khz_mono_f32, SttEngine, SttError, SILERO_FRAME_SAMPLES,
     TARGET_SAMPLE_RATE,
 };
-use alfred_server::voice::tts::{
+use alfred_server::services::voice::tts::{
     build_ssml, compute_sec_ms_gec, TtsEngine, TtsError, VOICE_EN, VOICE_ES,
 };
 use tempfile::TempDir;

@@ -2,11 +2,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use alfred_server::config::ServerConfig;
-use alfred_server::vault::guard::{VaultGuard, WriteOutcome};
-use alfred_server::vault::hub::{
+use alfred_server::services::vault::guard::{VaultGuard, WriteOutcome};
+use alfred_server::services::vault::hub::{
     ApiHub, PluginCreate, PluginKind, SkillPatch, SkillUpsert, SourceCreate, SourceKind,
 };
-use alfred_server::vault::VaultService;
+use alfred_server::services::vault::{VaultError, VaultService};
 use tempfile::TempDir;
 
 fn setup_test_vault() -> TempDir {
@@ -401,10 +401,10 @@ fn api_hub_rejects_corrupt_json_instead_of_swallowing() {
     let hub = ApiHub::new(temp_vault.path(), temp_cfg.path());
     assert!(matches!(
         hub.list_plugins(),
-        Err(alfred_server::vault::VaultError::Json(_))
+        Err(VaultError::Json(_))
     ));
     assert!(matches!(
         hub.list_sources(),
-        Err(alfred_server::vault::VaultError::Json(_))
+        Err(VaultError::Json(_))
     ));
 }

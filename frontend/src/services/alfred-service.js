@@ -1,88 +1,24 @@
-export const TOKEN_STORAGE_KEY = 'alfred_access_token';
-export const TOKEN_HEADER = 'X-Alfred-Token';
+import {
+  buildHeaders,
+  clearStoredToken,
+  getStoredToken,
+  isLocalOrigin,
+  parseError,
+  requestJson,
+  requestRaw,
+  setStoredToken,
+  TOKEN_HEADER,
+  TOKEN_STORAGE_KEY,
+} from './api-client.js';
 
-const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-
-export function isLocalOrigin(hostname = window.location.hostname) {
-  return LOCAL_HOSTNAMES.has(String(hostname || '').toLowerCase());
-}
-
-export function getStoredToken() {
-  try {
-    return window.localStorage.getItem(TOKEN_STORAGE_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-export function setStoredToken(token) {
-  try {
-    const clean = String(token || '').trim();
-    if (clean) {
-      window.localStorage.setItem(TOKEN_STORAGE_KEY, clean);
-    } else {
-      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // Ignorar errores de almacenamiento (modo privado restringido)
-  }
-}
-
-export function clearStoredToken() {
-  try {
-    window.localStorage.removeItem(TOKEN_STORAGE_KEY);
-  } catch {
-    // Ignorar errores de almacenamiento
-  }
-}
-
-function buildHeaders(extra = {}, tokenOverride) {
-  const headers = { ...extra };
-  const token = tokenOverride !== undefined ? tokenOverride : getStoredToken();
-  if (token) {
-    headers[TOKEN_HEADER] = token;
-  }
-  return headers;
-}
-
-async function parseError(response) {
-  let message = `Error HTTP ${response.status}`;
-  let requiresToken = response.status === 403;
-  try {
-    const data = await response.json();
-    if (data?.error) message = data.error;
-    if (data?.requires_token) requiresToken = true;
-  } catch {
-    // Conservar mensaje HTTP
-  }
-  const err = new Error(message);
-  err.status = response.status;
-  err.requiresToken = requiresToken;
-  return err;
-}
-
-async function requestJson(path, options = {}, tokenOverride) {
-  const hasJsonBody = options.body && !(options.body instanceof FormData) && typeof options.body !== 'string';
-  const headers = buildHeaders(
-    {
-      ...(hasJsonBody ? { 'Content-Type': 'application/json' } : {}),
-      ...(options.headers || {}),
-    },
-    tokenOverride
-  );
-
-  const response = await fetch(path, {
-    ...options,
-    headers,
-    body: hasJsonBody ? JSON.stringify(options.body) : options.body,
-  });
-
-  if (!response.ok) {
-    throw await parseError(response);
-  }
-
-  return response.json();
-}
+export {
+  clearStoredToken,
+  getStoredToken,
+  isLocalOrigin,
+  setStoredToken,
+  TOKEN_HEADER,
+  TOKEN_STORAGE_KEY,
+};
 
 export function getHealth() {
   return requestJson('/health', {}, '');
@@ -183,16 +119,10 @@ export function readBrainNote(path) {
 }
 
 export async function writeBrainNote({ path, content, conversationId = 'brain' }) {
-  const response = await fetch('/v1/alfred/brain/note', {
+  const response = await requestRaw('/v1/alfred/brain/note', {
     method: 'POST',
-    headers: buildHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ path, content, conversation_id: conversationId }),
+    body: { path, content, conversation_id: conversationId },
   });
-
-  if (!response.ok) {
-    throw await parseError(response);
-  }
-
   const data = await response.json();
   return { status: response.status, data };
 }
@@ -292,19 +222,13 @@ export function transcribeAudio(wavBlob, filename = 'utterance.wav') {
 }
 
 export async function speakText({ text, voice, signal }) {
-  const response = await fetch('/v1/alfred/voice/speak', {
+  const response = await requestRaw('/v1/alfred/voice/speak', {
     method: 'POST',
-    headers: buildHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
+    body: {
       text,
       ...(voice ? { voice } : {}),
-    }),
+    },
     signal,
   });
-
-  if (!response.ok) {
-    throw await parseError(response);
-  }
-
   return response.blob();
 }

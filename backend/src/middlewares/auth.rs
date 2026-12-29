@@ -12,7 +12,7 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::api::routes::AppState;
+use crate::app::AppState;
 
 /// Key name in [`SecretStore`] for the Tailscale/remote access token.
 pub const ALFRED_ACCESS_TOKEN_KEY: &str = "ALFRED_ACCESS_TOKEN";

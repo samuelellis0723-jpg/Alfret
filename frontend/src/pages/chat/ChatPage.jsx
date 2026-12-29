@@ -9,7 +9,7 @@ import {
   confirmAction,
   getChatHistory,
   streamChat,
-} from '../../services/alfredApi.js';
+} from '../../services/alfred-service.js';
 
 const CONVERSATION_ID = 'default';
 

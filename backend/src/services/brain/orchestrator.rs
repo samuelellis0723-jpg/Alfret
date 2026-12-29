@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::brain::confirm::{ConfirmationGate, GateDecision, PendingAction};
-use crate::vault::{ApiHub, VaultGuard, VaultService, WriteOutcome};
+use crate::config::database::open_and_init_db;
+use crate::services::brain::confirm::{ConfirmationGate, GateDecision, PendingAction};
+use crate::services::vault::{ApiHub, VaultGuard, VaultService, WriteOutcome};
 
 const MAX_TOOL_ROUNDS: usize = 5;
 const HISTORY_LIMIT: usize = 30;
@@ -22,7 +23,7 @@ pub enum OrchestratorError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("vault error: {0}")]
-    Vault(#[from] crate::vault::VaultError),
+    Vault(#[from] crate::services::vault::VaultError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -94,11 +95,7 @@ impl BrainOrchestrator {
         secrets: Arc<RwLock<SecretStore>>,
     ) -> Result<Self, OrchestratorError> {
         let db_path = db_path.into();
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = open_db(&db_path)?;
-        init_schema(&conn)?;
+        let conn = open_and_init_db(&db_path)?;
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
             vault,
@@ -577,33 +574,6 @@ fn builtin_vault_tools() -> Vec<ToolDef> {
             }),
         },
     ]
-}
-
-fn open_db(path: &PathBuf) -> Result<Connection, rusqlite::Error> {
-    let conn = Connection::open(path)?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "busy_timeout", 5000)?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    Ok(conn)
-}
-
-fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS conversations (
-            id TEXT PRIMARY KEY,
-            title TEXT NOT NULL DEFAULT '',
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            conversation_id TEXT NOT NULL,
-            role TEXT NOT NULL,
-            content TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-        );",
-    )
 }
 
 fn now_unix_secs() -> i64 {

@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alfred_core::ToolCall;
-use alfred_server::api::auth::ALFRED_TOKEN_HEADER;
-use alfred_server::brain::confirm::{ConfirmationGate, GateDecision, PendingAction};
-use alfred_server::brain::SseEvent;
+use alfred_server::app::{build_app, AppState};
 use alfred_server::config::ServerConfig;
-use alfred_server::vault::{SourceCreate, SourceKind};
-use alfred_server::{build_app, AppState};
+use alfred_server::middlewares::auth::ALFRED_TOKEN_HEADER;
+use alfred_server::services::brain::confirm::{ConfirmationGate, GateDecision, PendingAction};
+use alfred_server::services::brain::SseEvent;
+use alfred_server::services::vault::{SourceCreate, SourceKind};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};

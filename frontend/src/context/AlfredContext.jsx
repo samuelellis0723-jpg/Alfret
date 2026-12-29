@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { getHealth, getVoiceStatus } from '../services/alfredApi.js';
+import { getHealth, getVoiceStatus } from '../services/alfred-service.js';
 
 const AlfredContext = createContext(null);
 

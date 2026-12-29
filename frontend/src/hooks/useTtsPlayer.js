@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { speakText } from '../services/alfredApi.js';
+import { speakText } from '../services/alfred-service.js';
 
 export default function useTtsPlayer() {
   const [isSpeaking, setIsSpeaking] = useState(false);

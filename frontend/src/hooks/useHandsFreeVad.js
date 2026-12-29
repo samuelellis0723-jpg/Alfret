@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { transcribeAudio } from '../services/alfredApi.js';
+import { transcribeAudio } from '../services/alfred-service.js';
 
 const TARGET_SAMPLE_RATE = 16000;
 const RMS_THRESHOLD = 0.022;

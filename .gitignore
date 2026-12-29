@@ -1,6 +1,6 @@
 /target
 frontend/node_modules
-crates/alfred-server/static/
+backend/static/
 .superpowers/
 *.env
 *.db

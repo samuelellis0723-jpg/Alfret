@@ -6,7 +6,7 @@ import SkillsPage from '../pages/skills/SkillsPage.jsx';
 import SettingsPage from '../pages/settings/SettingsPage.jsx';
 import BrainPage from '../pages/brain/BrainPage.jsx';
 import { AlfredProvider } from '../context/AlfredContext.jsx';
-import { TOKEN_STORAGE_KEY } from '../services/alfredApi.js';
+import { TOKEN_STORAGE_KEY } from '../services/api-client.js';
 
 function setHostname(hostname) {
   Object.defineProperty(window, 'location', {

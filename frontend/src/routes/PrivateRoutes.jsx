@@ -5,7 +5,7 @@ import {
   getStoredToken,
   isLocalOrigin,
   setStoredToken,
-} from '../services/alfredApi.js';
+} from '../services/alfred-service.js';
 
 export default function PrivateRoutes({ children }) {
   const local = isLocalOrigin();

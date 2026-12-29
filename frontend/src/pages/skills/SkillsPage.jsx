@@ -13,7 +13,7 @@ import {
   updatePlugin,
   updateSkill,
   updateSource,
-} from '../../services/alfredApi.js';
+} from '../../services/alfred-service.js';
 
 const TABS = [
   { id: 'skills', label: 'Skills' },

@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "crates/alfred-core",
-    "crates/alfred-server",
+    "backend",
     "crates/alfred-edge",
 ]
 

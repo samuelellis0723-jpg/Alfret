@@ -4,8 +4,8 @@ pub mod tts;
 use std::path::PathBuf;
 
 pub use stt::{
-    decode_to_16khz_mono_f32, SttEngine, SttError, SttStatus, Transcript, TranscriptSegment,
-    DEFAULT_SILERO_THRESHOLD, SILERO_FRAME_SAMPLES, TARGET_SAMPLE_RATE,
+    build_smoothed_vad, decode_to_16khz_mono_f32, SttEngine, SttError, SttStatus, Transcript,
+    TranscriptSegment, DEFAULT_SILERO_THRESHOLD, SILERO_FRAME_SAMPLES, TARGET_SAMPLE_RATE,
 };
 pub use tts::{
     build_ssml, compute_sec_ms_gec, TtsEngine, TtsError, MAX_CACHEABLE_CHARS, VOICE_EN, VOICE_ES,

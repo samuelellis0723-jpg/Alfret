@@ -140,6 +140,25 @@ impl TtsEngine {
         text: &str,
         voice_override: Option<&str>,
     ) -> Result<(Vec<u8>, String, bool), TtsError> {
+        let unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let gec = compute_sec_ms_gec(unix_secs);
+        let conn_id = Uuid::new_v4().simple().to_string();
+        let url = format!(
+            "{EDGE_WSS_BASE}?TrustedClientToken={EDGE_TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC={gec}&Sec-MS-GEC-Version=1-{EDGE_CHROMIUM_FULL_VERSION}&ConnectionId={conn_id}"
+        );
+        self.synthesize_mp3_via_url(text, voice_override, &url)
+            .await
+    }
+
+    pub(crate) async fn synthesize_mp3_via_url(
+        &self,
+        text: &str,
+        voice_override: Option<&str>,
+        ws_url: &str,
+    ) -> Result<(Vec<u8>, String, bool), TtsError> {
         let normalized = text.trim();
         if normalized.is_empty() {
             return Err(TtsError::EmptyText);
@@ -156,7 +175,7 @@ impl TtsEngine {
             }
         }
 
-        let mp3 = tokio::time::timeout(WS_TIMEOUT, synthesize_edge_ws(normalized, &voice))
+        let mp3 = tokio::time::timeout(WS_TIMEOUT, synthesize_edge_ws(normalized, &voice, ws_url))
             .await
             .map_err(|_| TtsError::Timeout)??;
 
@@ -212,20 +231,10 @@ fn escape_xml(input: &str) -> String {
     out
 }
 
-async fn synthesize_edge_ws(text: &str, voice: &str) -> Result<Vec<u8>, TtsError> {
-    let unix_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let gec = compute_sec_ms_gec(unix_secs);
-    let conn_id = Uuid::new_v4().simple().to_string();
+async fn synthesize_edge_ws(text: &str, voice: &str, ws_url: &str) -> Result<Vec<u8>, TtsError> {
     let req_id = Uuid::new_v4().simple().to_string();
 
-    let url = format!(
-        "{EDGE_WSS_BASE}?TrustedClientToken={EDGE_TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC={gec}&Sec-MS-GEC-Version=1-{EDGE_CHROMIUM_FULL_VERSION}&ConnectionId={conn_id}"
-    );
-
-    let mut request = url
+    let mut request = ws_url
         .into_client_request()
         .map_err(|e| TtsError::RequestBuild(e.to_string()))?;
 
@@ -271,6 +280,7 @@ async fn synthesize_edge_ws(text: &str, voice: &str) -> Result<Vec<u8>, TtsError
         .map_err(|e| TtsError::WebSocket(e.to_string()))?;
 
     let mut audio_bytes = Vec::new();
+    let mut saw_turn_end = false;
     while let Some(frame) = ws.next().await {
         let msg = frame.map_err(|e| TtsError::WebSocket(e.to_string()))?;
         match msg {
@@ -290,6 +300,7 @@ async fn synthesize_edge_ws(text: &str, voice: &str) -> Result<Vec<u8>, TtsError
             }
             Message::Text(txt) => {
                 if txt.contains("Path:turn.end") {
+                    saw_turn_end = true;
                     break;
                 }
             }
@@ -302,6 +313,12 @@ async fn synthesize_edge_ws(text: &str, voice: &str) -> Result<Vec<u8>, TtsError
     }
 
     let _ = ws.close(None).await;
+
+    if !saw_turn_end {
+        return Err(TtsError::WebSocket(
+            "Edge TTS stream closed before Path:turn.end".to_string(),
+        ));
+    }
 
     if audio_bytes.is_empty() {
         return Err(TtsError::EmptyAudio);
@@ -332,19 +349,87 @@ fn write_cache_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     opts.mode(0o600);
 
-    {
+    let result = (|| -> Result<(), std::io::Error> {
         let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
+
+        #[cfg(unix)]
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+
+        fs::rename(&tmp_path, path)?;
+
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    fn build_audio_binary_frame(payload: &[u8]) -> Vec<u8> {
+        let header = b"X-RequestId:test\r\nContent-Type:audio/mpeg\r\nPath:audio\r\n";
+        let hdr_len = (header.len() as u16).to_be_bytes();
+        let mut frame = Vec::with_capacity(2 + header.len() + payload.len());
+        frame.extend_from_slice(&hdr_len);
+        frame.extend_from_slice(header);
+        frame.extend_from_slice(payload);
+        frame
     }
 
-    #[cfg(unix)]
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+    async fn spawn_mock_edge_ws(send_turn_end: bool, audio_chunk: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            // Consume speech.config and ssml text messages.
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+            let frame = build_audio_binary_frame(&audio_chunk);
+            ws.send(Message::Binary(frame.into())).await.unwrap();
+            if send_turn_end {
+                ws.send(Message::Text("Path:turn.end\r\n\r\n".into()))
+                    .await
+                    .unwrap();
+            }
+            let _ = ws.close(None).await;
+        });
+        format!("ws://{addr}/edge")
+    }
 
-    fs::rename(&tmp_path, path)?;
+    #[tokio::test]
+    async fn edge_ws_rejects_truncated_stream_without_turn_end_and_does_not_cache() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tts = TtsEngine::new(dir.path());
+        let text = "Hola señor, prueba truncada.";
+        let voice = tts.pick_voice(text, None);
+        let cache_path = tts.cache_path(&voice, text);
 
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        let url = spawn_mock_edge_ws(false, b"PARTIAL_MP3".to_vec()).await;
+        let err = tts
+            .synthesize_mp3_via_url(text, None, &url)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TtsError::WebSocket(_)), "got {err:?}");
+        assert!(!cache_path.exists(), "truncated audio must not be cached");
 
-    Ok(())
+        let ok_url = spawn_mock_edge_ws(true, b"COMPLETE_MP3".to_vec()).await;
+        let (bytes, chosen, hit) = tts.synthesize_mp3_via_url(text, None, &ok_url).await.unwrap();
+        assert!(!hit);
+        assert_eq!(chosen, VOICE_ES);
+        assert_eq!(bytes, b"COMPLETE_MP3");
+        assert!(cache_path.exists(), "complete audio must be cached");
+    }
 }

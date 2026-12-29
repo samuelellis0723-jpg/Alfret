@@ -1,16 +1,18 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use hound::{SampleFormat, WavReader};
 use serde::{Deserialize, Serialize};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
+use symphonia_opus::OpusDecoder;
 use thiserror::Error;
 use transcribe_rs::onnx::parakeet::ParakeetModel;
 use transcribe_rs::onnx::Quantization;
@@ -81,6 +83,7 @@ pub struct SttEngine {
     parakeet_dir: PathBuf,
     silero_vad_path: PathBuf,
     model: Arc<Mutex<Option<ParakeetModel>>>,
+    vad: Arc<Mutex<Option<SmoothedVad>>>,
 }
 
 impl SttEngine {
@@ -91,6 +94,7 @@ impl SttEngine {
             parakeet_dir: root.join(PARAKEET_DIR_NAME),
             silero_vad_path: root.join(SILERO_VAD_FILE_NAME),
             model: Arc::new(Mutex::new(None)),
+            vad: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -117,12 +121,14 @@ impl SttEngine {
         let parakeet_dir = self.parakeet_dir.clone();
         let silero_path = self.silero_vad_path.clone();
         let model_slot = Arc::clone(&self.model);
+        let vad_slot = Arc::clone(&self.vad);
 
         tokio::task::spawn_blocking(move || {
             let pcm = decode_to_16khz_mono_f32(&audio, &mime)?;
             let original_duration_ms = samples_to_ms(pcm.len(), TARGET_SAMPLE_RATE);
 
-            let (trimmed, used_vad, speech_ratio) = apply_vad_or_rms_trim(&pcm, &silero_path);
+            let (trimmed, used_vad, speech_ratio) =
+                apply_vad_or_rms_trim(&pcm, &silero_path, &vad_slot);
             if trimmed.is_empty() {
                 return Ok(Transcript {
                     text: String::new(),
@@ -263,6 +269,24 @@ fn decode_wav_mono(bytes: &[u8]) -> Result<(Vec<f32>, u32), SttError> {
     Ok((mono, spec.sample_rate))
 }
 
+/// Builds a [`SmoothedVad`] using the project's prefill/hangover/onset constants.
+///
+/// Argument order required by `transcribe_rs::vad::SmoothedVad::new`:
+/// `(inner, prefill_frames, hangover_frames, onset_frames)`.
+pub fn build_smoothed_vad(inner: Box<dyn Vad>) -> SmoothedVad {
+    SmoothedVad::new(inner, VAD_PREFILL_FRAMES, VAD_HANGOVER_FRAMES, VAD_ONSET_FRAMES)
+}
+
+fn codec_registry() -> &'static CodecRegistry {
+    static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut codecs = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut codecs);
+        codecs.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
+        codecs
+    })
+}
+
 fn decode_with_symphonia_mono(bytes: &[u8], mime_lower: &str) -> Result<(Vec<f32>, u32), SttError> {
     let mut hint = Hint::new();
     if let Some(ext) = extension_hint_from_mime(mime_lower) {
@@ -270,34 +294,41 @@ fn decode_with_symphonia_mono(bytes: &[u8], mime_lower: &str) -> Result<(Vec<f32
     }
 
     let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
-    let probed = symphonia::default::get_probe()
-        .format(
+    let mut format = symphonia::default::get_probe()
+        .probe(
             &hint,
             mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .map_err(|e| SttError::InvalidAudio(format!("unsupported or corrupt audio: {e}")))?;
 
-    let mut format = probed.format;
     let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .default_track(TrackType::Audio)
         .ok_or_else(|| SttError::InvalidAudio("no decodable audio track found".to_string()))?;
 
     let track_id = track.id;
-    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+    let codec_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or_else(|| {
+            SttError::InvalidAudio("track does not carry audio codec parameters".to_string())
+        })?
+        .clone();
+
+    let mut sample_rate = codec_params.sample_rate.unwrap_or(0);
+    let mut decoder = codec_registry()
+        .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
         .map_err(|e| SttError::InvalidAudio(format!("codec initialization failed: {e}")))?;
 
     let mut mono = Vec::new();
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut interleaved = Vec::<f32>::new();
 
     loop {
         let packet = match format.next_packet() {
-            Ok(pkt) => pkt,
+            Ok(Some(pkt)) => pkt,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
                 break;
             }
@@ -315,7 +346,7 @@ fn decode_with_symphonia_mono(bytes: &[u8], mime_lower: &str) -> Result<(Vec<f32
             }
         };
 
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
 
@@ -333,27 +364,18 @@ fn decode_with_symphonia_mono(bytes: &[u8], mime_lower: &str) -> Result<(Vec<f32
             }
         };
 
-        let spec = *decoded.spec();
+        let spec = decoded.spec();
         if sample_rate == 0 {
-            sample_rate = spec.rate;
+            sample_rate = spec.rate();
         }
-        let channels = spec.channels.count().max(1);
-        let frames = decoded.frames();
-        if frames == 0 {
+        let channels = spec.channels().count().max(1);
+        if decoded.is_empty() {
             continue;
         }
 
-        let required = (frames * channels) as u64;
-        let buf = match &mut sample_buf {
-            Some(existing) if existing.capacity() >= required as usize => existing,
-            _ => {
-                sample_buf = Some(SampleBuffer::<f32>::new(required, spec));
-                sample_buf.as_mut().expect("sample buffer just initialized")
-            }
-        };
-
-        buf.copy_interleaved_ref(decoded);
-        mono.extend(mix_interleaved_to_mono(buf.samples(), channels));
+        interleaved.clear();
+        decoded.copy_to_vec_interleaved(&mut interleaved);
+        mono.extend(mix_interleaved_to_mono(&interleaved, channels));
     }
 
     Ok((mono, sample_rate))
@@ -450,49 +472,55 @@ fn resample_to_rate(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     out
 }
 
-fn apply_vad_or_rms_trim(samples: &[f32], silero_vad_path: &Path) -> (Vec<f32>, bool, f32) {
+fn apply_vad_or_rms_trim(
+    samples: &[f32],
+    silero_vad_path: &Path,
+    vad_slot: &Arc<Mutex<Option<SmoothedVad>>>,
+) -> (Vec<f32>, bool, f32) {
     if samples.is_empty() {
         return (Vec::new(), false, 0.0);
     }
 
     if silero_vad_path.is_file() {
-        if let Ok(raw_vad) = SileroVad::new(silero_vad_path, DEFAULT_SILERO_THRESHOLD) {
-            let mut vad = SmoothedVad::new(
-                Box::new(raw_vad),
-                VAD_ONSET_FRAMES,
-                VAD_HANGOVER_FRAMES,
-                VAD_PREFILL_FRAMES,
-            );
-            let mut active = Vec::new();
-            let mut total_frames = 0usize;
-            let mut speech_frames = 0usize;
-            let mut was_in_speech = false;
-            let mut frame_buf = [0.0f32; SILERO_FRAME_SAMPLES];
-
-            for chunk in samples.chunks(SILERO_FRAME_SAMPLES) {
-                total_frames += 1;
-                frame_buf.fill(0.0);
-                frame_buf[..chunk.len()].copy_from_slice(chunk);
-
-                let is_speech = vad.is_speech(&frame_buf).unwrap_or(false);
-                if is_speech {
-                    speech_frames += 1;
-                    if !was_in_speech {
-                        active.extend(vad.drain_prefill());
-                    }
-                    active.extend_from_slice(chunk);
-                    was_in_speech = true;
-                } else {
-                    was_in_speech = false;
+        if let Ok(mut guard) = vad_slot.lock() {
+            if guard.is_none() {
+                if let Ok(raw_vad) = SileroVad::new(silero_vad_path, DEFAULT_SILERO_THRESHOLD) {
+                    *guard = Some(build_smoothed_vad(Box::new(raw_vad)));
                 }
             }
+            if let Some(vad) = guard.as_mut() {
+                vad.reset();
+                let mut active = Vec::new();
+                let mut total_frames = 0usize;
+                let mut speech_frames = 0usize;
+                let mut was_in_speech = false;
+                let mut frame_buf = [0.0f32; SILERO_FRAME_SAMPLES];
 
-            let ratio = if total_frames > 0 {
-                speech_frames as f32 / total_frames as f32
-            } else {
-                0.0
-            };
-            return (active, true, ratio);
+                for chunk in samples.chunks(SILERO_FRAME_SAMPLES) {
+                    total_frames += 1;
+                    frame_buf.fill(0.0);
+                    frame_buf[..chunk.len()].copy_from_slice(chunk);
+
+                    let is_speech = vad.is_speech(&frame_buf).unwrap_or(false);
+                    if is_speech {
+                        speech_frames += 1;
+                        if !was_in_speech {
+                            active.extend(vad.drain_prefill());
+                        }
+                        active.extend_from_slice(chunk);
+                        was_in_speech = true;
+                    } else {
+                        was_in_speech = false;
+                    }
+                }
+
+                let ratio = if total_frames > 0 {
+                    speech_frames as f32 / total_frames as f32
+                } else {
+                    0.0
+                };
+                return (active, true, ratio);
+            }
         }
     }
 

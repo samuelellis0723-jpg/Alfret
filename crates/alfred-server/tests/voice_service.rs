@@ -1,11 +1,15 @@
 use std::fs;
 use std::path::Path;
 
-use alfred_server::voice::stt::{decode_to_16khz_mono_f32, SttEngine, SttError, TARGET_SAMPLE_RATE};
+use alfred_server::voice::stt::{
+    build_smoothed_vad, decode_to_16khz_mono_f32, SttEngine, SttError, SILERO_FRAME_SAMPLES,
+    TARGET_SAMPLE_RATE,
+};
 use alfred_server::voice::tts::{
     build_ssml, compute_sec_ms_gec, TtsEngine, TtsError, VOICE_EN, VOICE_ES,
 };
 use tempfile::TempDir;
+use transcribe_rs::vad::{EnergyVad, Vad};
 
 /// Builds a valid uncompressed 16-bit PCM WAV buffer in memory.
 fn build_pcm16_wav(sample_rate: u32, channels: u16, frames: &[[i16; 2]]) -> Vec<u8> {
@@ -157,6 +161,121 @@ fn stt_decodes_48khz_stereo_wav_to_16khz_mono_f32() {
         decode_to_16khz_mono_f32(b"not valid audio data", "audio/webm"),
         Err(SttError::InvalidAudio(_))
     ));
+}
+
+/// Computes the standard Ogg CRC-32 (polynomial 0x04C11DB7, non-reflected).
+fn ogg_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0;
+    for &byte in data {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Serializes one Ogg page containing the supplied packet payloads.
+fn build_ogg_page(
+    serial: u32,
+    seq: u32,
+    header_type: u8,
+    granule_pos: u64,
+    packets: &[&[u8]],
+) -> Vec<u8> {
+    let mut lacing = Vec::new();
+    let mut body = Vec::new();
+    for pkt in packets {
+        let mut remaining = pkt.len();
+        while remaining >= 255 {
+            lacing.push(255u8);
+            remaining -= 255;
+        }
+        lacing.push(remaining as u8);
+        body.extend_from_slice(pkt);
+    }
+
+    let mut page = Vec::with_capacity(27 + lacing.len() + body.len());
+    page.extend_from_slice(b"OggS");
+    page.push(0); // version
+    page.push(header_type);
+    page.extend_from_slice(&granule_pos.to_le_bytes());
+    page.extend_from_slice(&serial.to_le_bytes());
+    page.extend_from_slice(&seq.to_le_bytes());
+    page.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+    page.push(lacing.len() as u8);
+    page.extend_from_slice(&lacing);
+    page.extend_from_slice(&body);
+
+    let crc = ogg_crc32(&page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+/// Builds a valid RFC 7845 Ogg Opus stream with 50 × 20 ms Fullband stereo frames (1.0 s).
+fn build_ogg_opus_1s_stereo() -> Vec<u8> {
+    let serial = 0x1234_5678u32;
+    let opus_head: [u8; 19] = [
+        b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', // magic
+        1,    // version
+        2,    // stereo
+        0x00, 0x00, // pre-skip = 0 samples (LE) for exact 1.0 s check
+        0x80, 0xBB, 0x00, 0x00, // input sample rate = 48000 Hz (LE)
+        0x00, 0x00, // output gain = 0 dB
+        0,    // mapping family 0
+    ];
+    let mut opus_tags = Vec::new();
+    opus_tags.extend_from_slice(b"OpusTags");
+    let vendor = b"alfred-test";
+    opus_tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    opus_tags.extend_from_slice(vendor);
+    opus_tags.extend_from_slice(&0u32.to_le_bytes()); // 0 user comments
+
+    // Valid RFC 6716 20 ms Fullband stereo CELT silence packet (decodes to 960 frames @ 48 kHz).
+    let packet = [0xFCu8, 0xFF, 0xFE];
+    let packets: Vec<&[u8]> = vec![&packet; 50];
+
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&build_ogg_page(serial, 0, 0x02, 0, &[&opus_head])); // BOS
+    stream.extend_from_slice(&build_ogg_page(serial, 1, 0x00, 0, &[&opus_tags]));
+    stream.extend_from_slice(&build_ogg_page(serial, 2, 0x04, 48_000, &packets)); // EOS
+    stream
+}
+
+#[test]
+fn smoothed_vad_respects_onset_and_prefill_order() {
+    let mut vad = build_smoothed_vad(Box::new(EnergyVad::new(SILERO_FRAME_SAMPLES, 0.1)));
+    let silence = vec![0.0f32; SILERO_FRAME_SAMPLES];
+    let speech = vec![0.5f32; SILERO_FRAME_SAMPLES];
+
+    // Feed 15 silent prefill frames.
+    for _ in 0..15 {
+        assert!(!vad.is_speech(&silence).unwrap());
+    }
+
+    // Onset requires 2 consecutive speech frames (60 ms), NOT 15!
+    assert!(!vad.is_speech(&speech).unwrap());
+    assert!(vad.is_speech(&speech).unwrap());
+
+    // Prefill retains 15 prior frames (14 silent + 1st speech frame = 15 * 480 samples).
+    let prefill = vad.drain_prefill();
+    assert_eq!(prefill.len(), 15 * SILERO_FRAME_SAMPLES);
+}
+
+#[test]
+fn stt_decodes_ogg_opus_to_16khz_mono_f32() {
+    let ogg_opus = build_ogg_opus_1s_stereo();
+    let pcm = decode_to_16khz_mono_f32(&ogg_opus, "audio/ogg;codecs=opus").unwrap();
+    assert!(
+        (pcm.len() as i64 - 16_000).abs() <= 32,
+        "expected ~16000 mono samples from 1s Ogg/Opus, got {}",
+        pcm.len()
+    );
+    assert!(pcm.iter().all(|s| (-1.0..=1.0).contains(s)));
 }
 
 #[tokio::test]

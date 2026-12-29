@@ -1,0 +1,8 @@
+/target
+frontend/node_modules
+crates/alfred-server/static/
+.superpowers/
+*.env
+*.db
+*.db-wal
+*.db-shm

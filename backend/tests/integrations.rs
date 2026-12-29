@@ -703,3 +703,27 @@ fn calendar_parse_ics_ignores_nested_valarm_properties() {
     assert_eq!(events[0].description, "Confirmar asistencia antes del mediodia");
     assert_eq!(events[0].location, "Restaurante Central");
 }
+
+#[test]
+fn calendar_parse_ics_handles_multibyte_utf8_at_prefix_boundaries_without_panic() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+    let raw_ics = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "BEGIN:VEVENT\r\n",
+        // Multi-byte UTF-8 lines straddling byte indices 4 and 6 directly.
+        "ab🎉x\r\n",
+        "abcd🎉x\r\n",
+        "••áé\r\n",
+        "SUMMARY:•á Reunión 🎉\r\n",
+        "DESCRIPTION:a🎉b\r\n",
+        "DTSTART:20261230T150000Z\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n",
+    );
+
+    let events = CalendarClient::parse_ics(raw_ics, now, 7);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].summary, "•á Reunión 🎉");
+    assert_eq!(events[0].description, "a🎉b");
+}

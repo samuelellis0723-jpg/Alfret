@@ -117,11 +117,19 @@ impl CalendarClient {
             }
 
             // Track nested components (e.g. VALARM) so their properties never overwrite the parent VEVENT.
-            if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("BEGIN:") {
+            if trimmed
+                .as_bytes()
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"BEGIN:"))
+            {
                 nested_depth += 1;
                 continue;
             }
-            if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("END:") {
+            if trimmed
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"END:"))
+            {
                 if nested_depth > 0 {
                     nested_depth -= 1;
                     continue;

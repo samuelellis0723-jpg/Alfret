@@ -16,8 +16,9 @@ use crate::app::AppState;
 use crate::models::api_error;
 use crate::services::brain::confirm::PendingAction;
 use crate::services::edge::{
-    is_safe_action, is_sensitive_action, now_unix_ms, EdgeError, EdgeHub, EdgeStatus,
-    DEFAULT_EDGE_DEVICE, DEFAULT_EDGE_RPC_TIMEOUT, SAFE_EDGE_ACTIONS, SENSITIVE_EDGE_ACTIONS,
+    format_edge_command_description, is_safe_action, is_sensitive_action, now_unix_ms, EdgeError,
+    EdgeHub, EdgeStatus, DEFAULT_EDGE_DEVICE, DEFAULT_EDGE_RPC_TIMEOUT, SAFE_EDGE_ACTIONS,
+    SENSITIVE_EDGE_ACTIONS,
 };
 
 const MAX_RPC_TIMEOUT_MS: u64 = 30_000;
@@ -232,7 +233,12 @@ pub async fn edge_status(State(state): State<Arc<AppState>>) -> Json<EdgeStatus>
 pub async fn edge_pairing(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let ws_url = build_ws_url(&headers);
     match state.edge.build_pairing_info(&ws_url, &state.access_token) {
-        Ok(info) => (StatusCode::OK, Json(info)).into_response(),
+        Ok(info) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(info),
+        )
+            .into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
@@ -255,11 +261,17 @@ pub async fn edge_rpc(
             .filter(|s| !s.is_empty())
             .unwrap_or("edge")
             .to_string();
+        let extra_secrets = state
+            .secrets
+            .read()
+            .map(|s| s.all_secret_values())
+            .unwrap_or_default();
+        let description = format_edge_command_description(&action_norm, &req.args, &extra_secrets);
         let pending = state.confirm.propose(
             &conv_id,
             PendingAction::new(
                 "edge_command",
-                format!("Ejecutar acción táctil `{action_norm}` en {DEFAULT_EDGE_DEVICE}"),
+                description,
                 json!({
                     "action": action_norm,
                     "args": req.args,
@@ -318,13 +330,15 @@ fn build_ws_url(headers: &HeaderMap) -> String {
         .get("x-forwarded-host")
         .or_else(|| headers.get(header::HOST))
         .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
         .map(str::trim)
-        .filter(|h| !h.is_empty() && !h.chars().any(|c| c.is_whitespace() || c == '/' || c == '\\'))
+        .filter(|h| !h.is_empty() && is_valid_host(h))
         .unwrap_or("127.0.0.1:8787");
 
     let forwarded_proto = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
         .map(|s| s.trim().to_ascii_lowercase());
 
     let is_tls = matches!(forwarded_proto.as_deref(), Some("https") | Some("wss"))
@@ -332,4 +346,9 @@ fn build_ws_url(headers: &HeaderMap) -> String {
 
     let scheme = if is_tls { "wss" } else { "ws" };
     format!("{scheme}://{host}/v1/alfred/edge/ws")
+}
+
+fn is_valid_host(host: &str) -> bool {
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
 }

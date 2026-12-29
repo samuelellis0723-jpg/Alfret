@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 use crate::config::database::open_and_init_db;
 use crate::services::brain::confirm::{ConfirmationGate, GateDecision, PendingAction};
 use crate::services::edge::{
-    is_safe_action, is_sensitive_action, EdgeHub, DEFAULT_EDGE_DEVICE, DEFAULT_EDGE_RPC_TIMEOUT,
-    SAFE_EDGE_ACTIONS, SENSITIVE_EDGE_ACTIONS,
+    format_edge_command_description, is_safe_action, is_sensitive_action, EdgeHub,
+    DEFAULT_EDGE_DEVICE, DEFAULT_EDGE_RPC_TIMEOUT, SAFE_EDGE_ACTIONS, SENSITIVE_EDGE_ACTIONS,
 };
 use crate::services::integrations::{CalendarClient, GmailClient, IntegrationError, WebTools};
 use crate::services::noca::{NocaControllers, NocaError, PowerAction};
@@ -903,9 +903,16 @@ impl BrainOrchestrator {
                     .unwrap_or_else(|| json!({}));
 
                 if is_sensitive_action(&action_norm) {
+                    let extra_secrets = self
+                        .secrets
+                        .read()
+                        .map(|s| s.all_secret_values())
+                        .unwrap_or_default();
+                    let description =
+                        format_edge_command_description(&action_norm, &args, &extra_secrets);
                     let pending = PendingAction::new(
                         "edge_command",
-                        format!("Ejecutar acción táctil `{action_norm}` en {DEFAULT_EDGE_DEVICE}"),
+                        description,
                         json!({
                             "action": action_norm,
                             "args": args,

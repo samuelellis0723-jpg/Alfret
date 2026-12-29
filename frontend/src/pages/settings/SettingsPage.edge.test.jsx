@@ -116,4 +116,60 @@ describe('SettingsPage — Kokoro-82M y emparejamiento Moto G31 (QR)', () => {
     ).toBeInTheDocument();
     expect(screen.getByText(/\/data\/adb\/alfred\/keys\.env/)).toBeInTheDocument();
   });
+
+  it('muestra aviso manual si navigator.clipboard no está disponible', async () => {
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+
+    globalThis.fetch = vi.fn((url) => {
+      const path = String(url);
+      if (path.includes('/edge/pairing')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ws_url: 'wss://alfred.tailnet.ts.net/v1/alfred/edge/ws',
+            token: 'tok-qr-demo',
+            device: 'moto-g31',
+            env_snippet: 'ALFRED_WS_URL=wss://alfred.tailnet.ts.net/v1/alfred/edge/ws\n',
+            qr_data_uri:
+              'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjwvc3ZnPg==',
+          }),
+        });
+      }
+      if (path.includes('/keys')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ keys: [], providers: [] }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+    });
+
+    try {
+      render(
+        <AlfredProvider>
+          <SettingsPage />
+        </AlfredProvider>
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /Mostrar QR de emparejamiento/i }));
+      const copyBtn = await screen.findByRole('button', { name: /Copiar ws_url/i });
+      fireEvent.click(copyBtn);
+
+      expect(
+        await screen.findByText(/No se pudo acceder al portapapeles automáticamente/i)
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/copiado al portapapeles/i)).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
 });

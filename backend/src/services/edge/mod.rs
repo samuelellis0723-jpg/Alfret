@@ -52,6 +52,24 @@ pub fn is_safe_action(action: &str) -> bool {
     SAFE_EDGE_ACTIONS.contains(&norm.as_str())
 }
 
+/// Builds a user-facing confirmation description for a sensitive edge command,
+/// including a concise `SafetyGuard`-redacted preview of `args`.
+pub fn format_edge_command_description(
+    action: &str,
+    args: &Value,
+    extra_secrets: &[String],
+) -> String {
+    let raw_args = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
+    let redacted = SafetyGuard::redact_with_secrets(&raw_args, extra_secrets);
+    let preview: String = redacted.chars().take(120).collect();
+    let suffix = if redacted.chars().count() > 120 {
+        "…"
+    } else {
+        ""
+    };
+    format!("Ejecutar acción táctil `{action}` en {DEFAULT_EDGE_DEVICE} ({preview}{suffix})")
+}
+
 /// Errors produced by [`EdgeHub`] operations.
 #[derive(Debug, Error)]
 pub enum EdgeError {
@@ -335,12 +353,17 @@ impl EdgeHub {
         extra_secrets: &[String],
     ) -> Result<String, EdgeError> {
         let date = Local::now().format("%Y-%m-%d").to_string();
-        let slug = sanitize_slug(title);
+        let trimmed_title = title.trim();
+        let redacted_title = SafetyGuard::redact_with_secrets(trimmed_title, extra_secrets);
+        let slug = if SafetyGuard::looks_secret(trimmed_title) || redacted_title != trimmed_title {
+            "captura".to_string()
+        } else {
+            sanitize_slug(&redacted_title)
+        };
         let short_id = sanitize_short_id(capture_id);
         let rel = format!("00-Capturas/{date}-{slug}-{short_id}.md");
 
-        let clean_title = SafetyGuard::redact_with_secrets(title.trim(), extra_secrets)
-            .replace(['\r', '\n'], " ");
+        let clean_title = redacted_title.replace(['\r', '\n'], " ");
         let heading = if clean_title.is_empty() {
             "Captura móvil".to_string()
         } else {

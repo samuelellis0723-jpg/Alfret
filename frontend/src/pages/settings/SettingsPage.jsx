@@ -126,8 +126,14 @@ export default function SettingsPage() {
 
   const handleCopyEdgeText = async (text, label) => {
     if (!text) return;
+    if (!navigator.clipboard?.writeText) {
+      setEdgeCopyNotice(
+        `No se pudo acceder al portapapeles automáticamente; copia ${label} manualmente.`
+      );
+      return;
+    }
     try {
-      await navigator.clipboard?.writeText(text);
+      await navigator.clipboard.writeText(text);
       setEdgeCopyNotice(`${label} copiado al portapapeles.`);
     } catch {
       setEdgeCopyNotice(`No se pudo copiar automáticamente; copia ${label} de forma manual.`);

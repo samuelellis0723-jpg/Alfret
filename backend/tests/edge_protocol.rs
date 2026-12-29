@@ -235,6 +235,39 @@ fn ingest_offline_capture_sanitizes_path_redacts_secrets_and_writes_frontmatter(
     assert!(saved.contains("actualizado:"));
     assert!(saved.contains("comprar café"));
     assert!(!saved.contains("sk-or-v1-shouldredact123456"));
+
+    // Case-sensitive API key in title must never leak into filename under 00-Capturas/.
+    let key_rel = hub
+        .ingest_offline_capture(
+            &guard,
+            "Nota AIzaSyNeverSyncGemini1234567890",
+            "Cuerpo de prueba",
+            "cap_key_01",
+        )
+        .expect("ingest key capture");
+    assert!(
+        !key_rel.to_ascii_lowercase().contains("aizasyneversyncgemini"),
+        "API key leaked into capture filename: {key_rel}"
+    );
+    assert!(key_rel.contains("-captura-"));
+    let key_saved = fs::read_to_string(vault_root.join(&key_rel)).expect("read key capture");
+    assert!(!key_saved.contains("AIzaSyNeverSyncGemini1234567890"));
+
+    // Exact extra_secrets value in title must also fall back to `captura`.
+    let extra_rel = hub
+        .ingest_offline_capture_with_secrets(
+            &guard,
+            "Recordar frase_privada_exacta_9911",
+            "Detalle benigno",
+            "cap_extra_02",
+            &["frase_privada_exacta_9911".to_string()],
+        )
+        .expect("ingest extra secret capture");
+    assert!(
+        !extra_rel.to_ascii_lowercase().contains("frase"),
+        "extra secret leaked into capture filename: {extra_rel}"
+    );
+    assert!(extra_rel.contains("-captura-"));
 }
 
 #[tokio::test]
@@ -280,6 +313,13 @@ async fn edge_routes_enforce_tailscale_auth_and_reject_sensitive_unconfirmed_rpc
     pair_req.extensions_mut().insert(loopback_connect_info());
     let pair_resp = app.clone().oneshot(pair_req).await.unwrap();
     assert_eq!(pair_resp.status(), StatusCode::OK);
+    assert_eq!(
+        pair_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
     let body: Value =
         serde_json::from_slice(&pair_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
@@ -291,6 +331,42 @@ async fn edge_routes_enforce_tailscale_auth_and_reject_sensitive_unconfirmed_rpc
         .as_str()
         .unwrap()
         .starts_with("data:image/svg+xml;base64,"));
+
+    // 2b. Multi-value proxy headers use first item; invalid host chars fall back safely.
+    let mut multi_req = Request::builder()
+        .uri("/v1/alfred/edge/pairing")
+        .header("X-Forwarded-Host", "pc.tailnet.ts.net, proxy.internal")
+        .header("X-Forwarded-Proto", "https, http")
+        .header(ALFRED_TOKEN_HEADER, token.clone())
+        .body(Body::empty())
+        .unwrap();
+    multi_req.extensions_mut().insert(loopback_connect_info());
+    let multi_resp = app.clone().oneshot(multi_req).await.unwrap();
+    assert_eq!(multi_resp.status(), StatusCode::OK);
+    let multi_body: Value =
+        serde_json::from_slice(&multi_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(
+        multi_body["ws_url"],
+        "wss://pc.tailnet.ts.net/v1/alfred/edge/ws"
+    );
+
+    let mut spoof_req = Request::builder()
+        .uri("/v1/alfred/edge/pairing")
+        .header("X-Forwarded-Host", "evil.example@pc.tailnet.ts.net")
+        .header(ALFRED_TOKEN_HEADER, token.clone())
+        .body(Body::empty())
+        .unwrap();
+    spoof_req.extensions_mut().insert(loopback_connect_info());
+    let spoof_resp = app.clone().oneshot(spoof_req).await.unwrap();
+    assert_eq!(spoof_resp.status(), StatusCode::OK);
+    let spoof_body: Value =
+        serde_json::from_slice(&spoof_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(
+        spoof_body["ws_url"],
+        "ws://127.0.0.1:8787/v1/alfred/edge/ws"
+    );
 
     // 3. POST /v1/alfred/edge/rpc rejects unconfirmed tap/swipe/text_input with 400 (even with confirmed: true).
     for action in ["tap", "swipe", "text_input", "TAP"] {
@@ -517,12 +593,41 @@ async fn orchestrator_edge_command_requires_confirmation_for_sensitive_touch() {
 
     let mut saw_confirm = false;
     while let Ok(ev) = rx.try_recv() {
-        if matches!(ev, SseEvent::Confirm { kind, .. } if kind == "edge_command") {
-            saw_confirm = true;
+        if let SseEvent::Confirm {
+            kind, description, ..
+        } = ev
+        {
+            if kind == "edge_command" {
+                assert!(
+                    description.contains("540") && description.contains("1200"),
+                    "confirmation description must preview args, got: {description}"
+                );
+                saw_confirm = true;
+            }
         }
     }
     assert!(saw_confirm, "expected SseEvent::Confirm with kind edge_command");
     assert!(state.confirm.pending_for("conv-edge").is_some());
+
+    // Sensitive text_input containing a secret redacts the preview before displaying to user.
+    let secret_tc = ToolCall {
+        id: "tc-edge-text".to_string(),
+        name: "edge_command".to_string(),
+        arguments: json!({
+            "action": "text_input",
+            "args": { "text": "enviar sk-or-v1-shouldredact123456 ahora" }
+        }),
+    };
+    let _ = state
+        .orchestrator
+        .run_tool_call("conv-edge-secret", &secret_tc, &tx)
+        .await;
+    while let Ok(ev) = rx.try_recv() {
+        if let SseEvent::Confirm { description, .. } = ev {
+            assert!(!description.contains("sk-or-v1-shouldredact123456"));
+            assert!(description.contains("[REDACTED_KEY]"));
+        }
+    }
 
     // Read-only telemetry tool reports disconnected cleanly without confirmation.
     let tel_tc = ToolCall {

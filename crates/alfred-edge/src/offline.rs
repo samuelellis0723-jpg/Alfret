@@ -24,6 +24,23 @@ pub const DEFAULT_GROQ_WHISPER_URL: &str = "https://api.groq.com/openai/v1/audio
 pub const DEFAULT_GROQ_WHISPER_MODEL: &str = "whisper-large-v3-turbo";
 
 const SNAPSHOT_NOTES_ORDER: &[&str] = &["SOUL.md", "Inicio.md", "50-Agenda/Recordatorios.md"];
+const SECRET_ENV_KEYS: &[&str] = &[
+    "GROQ_API_KEY",
+    "ALFRED_ACCESS_TOKEN",
+    "ALFRED_TOKEN",
+    "OPENROUTER_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "NVIDIA_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MISTRAL_API_KEY",
+    "COHERE_API_KEY",
+    "TELEGRAM_BOT_TOKEN",
+    "GMAIL_APP_PASSWORD",
+    "TWILIO_AUTH_TOKEN",
+    "HF_TOKEN",
+];
 const MAX_SNAPSHOT_CHARS_PER_NOTE: usize = 3000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const ERROR_BODY_SNIPPET_CHARS: usize = 240;
@@ -332,14 +349,21 @@ impl OfflineSentinel {
         F: FnMut(QueuedCapture) -> Fut,
         Fut: Future<Output = Result<bool, String>>,
     {
-        let pending = self.pending_captures()?;
+        let sentinel_list = self.clone();
+        let pending = tokio::task::spawn_blocking(move || sentinel_list.pending_captures())
+            .await
+            .map_err(|err| OfflineError::Io(std::io::Error::other(err)))??;
         let mut report = DrainReport::default();
 
         for capture in pending {
             report.attempted += 1;
             match send_fn(capture.clone()).await {
                 Ok(true) => {
-                    self.mark_synced(&capture.id)?;
+                    let sentinel_mark = self.clone();
+                    let capture_id = capture.id.clone();
+                    tokio::task::spawn_blocking(move || sentinel_mark.mark_synced(&capture_id))
+                        .await
+                        .map_err(|err| OfflineError::Io(std::io::Error::other(err)))??;
                     report.synced += 1;
                 }
                 Ok(false) => {
@@ -403,7 +427,7 @@ impl OfflineSentinel {
             .filter(|v| !v.is_empty())
             .unwrap_or(DEFAULT_GROQ_MODEL);
 
-        let extra_secrets = secrets.all_secret_values();
+        let extra_secrets = collect_extra_secrets(secrets);
         let safe_user = SafetyGuard::redact_with_secrets(trimmed, &extra_secrets);
         let system_prompt = self.build_sentinel_system_prompt()?;
 
@@ -446,7 +470,7 @@ impl OfflineSentinel {
             .and_then(Value::as_str)
             .ok_or_else(|| OfflineError::Json("falta choices[0].message.content".to_string()))?;
 
-        Ok(content.to_string())
+        Ok(SafetyGuard::redact_with_secrets(content, &extra_secrets))
     }
 
     /// Transcribes audio bytes via Groq Whisper (`whisper-large-v3-turbo`) using multipart POST.
@@ -463,7 +487,7 @@ impl OfflineSentinel {
         }
 
         let api_key = required_groq_key(secrets)?;
-        let extra_secrets = secrets.all_secret_values();
+        let extra_secrets = collect_extra_secrets(secrets);
         let safe_name = sanitize_audio_filename(filename);
 
         let file_part = Part::bytes(audio_bytes.to_vec()).file_name(safe_name);
@@ -512,11 +536,37 @@ fn required_groq_key(secrets: &SecretStore) -> Result<String, OfflineError> {
         ))
 }
 
+fn collect_extra_secrets(secrets: &SecretStore) -> Vec<String> {
+    let mut out = Vec::new();
+    for &key in SECRET_ENV_KEYS {
+        if let Some(val) = secrets.get(key).map(str::trim).filter(|v| !v.is_empty()) {
+            if !out.iter().any(|existing| existing == val) {
+                out.push(val.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn build_http_client() -> Result<Client, OfflineError> {
-    // Ensure a rustls CryptoProvider (`ring`) is installed for cmake-free musl TLS builds.
+    // Ensure a rustls CryptoProvider (`ring`) is installed for cmake-free musl TLS builds
+    // (also covers tokio-tungstenite `wss://`).
     #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.clone().install_default();
+
+    // Bundle webpki-roots directly so static musl builds on Android do not depend on /etc/ssl/certs.
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| OfflineError::InvalidInput(format!("error configurando TLS: {err}")))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
     Client::builder()
+        .use_preconfigured_tls(tls_config)
         .timeout(HTTP_TIMEOUT)
         .build()
         .map_err(OfflineError::Http)

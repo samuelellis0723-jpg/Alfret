@@ -63,6 +63,7 @@ touch "$LOG_FILE"
 chmod 0600 "$LOG_FILE"
 export ALFRED_EDGE_ENV_FILE="$ENV_FILE"
 export ALFRED_EDGE_LOG_FILE="$LOG_FILE"
+export SSL_CERT_DIR="/system/etc/security/cacerts"
 nohup "$BIN" > /dev/null 2>&1 < /dev/null &
 new_pid=$!
 echo "$new_pid" > "$PID_FILE"

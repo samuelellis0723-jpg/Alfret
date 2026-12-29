@@ -539,3 +539,108 @@ async fn end_to_end_offline_drain_writes_to_server_00_capturas() {
         .count();
     assert_eq!(count_after, 2, "reconnect must not duplicate synced captures");
 }
+
+#[tokio::test]
+async fn sentinel_chat_redacts_secrets_without_redacting_config_values() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("local_addr");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured);
+
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let req = read_http_request(&mut stream).await;
+        captured_bg.lock().unwrap().push(req);
+
+        let response_json = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Dispositivo moto-g31 con llama-3.3-70b-versatile en ws://100.64.0.1:8765/v1/alfred/edge/ws y db /data/adb/alfred/offline.db; clave plain-groq-secret-value-99 y tok-edge-secret-99"
+                }
+            }]
+        })
+        .to_string();
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_json.len(),
+            response_json
+        );
+        let _ = stream.write_all(raw_resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("sentinel/offline.db");
+    let secrets_path = tmp.path().join("keys/keys.env");
+    let mut secrets = SecretStore::load(&secrets_path).expect("load secrets");
+    secrets.save_key("ALFRED_DEVICE", "moto-g31").unwrap();
+    secrets
+        .save_key("GROQ_MODEL", "llama-3.3-70b-versatile")
+        .unwrap();
+    secrets
+        .save_key(
+            "ALFRED_SERVER_WS_URL",
+            "ws://100.64.0.1:8765/v1/alfred/edge/ws",
+        )
+        .unwrap();
+    secrets
+        .save_key("ALFRED_EDGE_DB_PATH", "/data/adb/alfred/offline.db")
+        .unwrap();
+    secrets
+        .save_key("ALFRED_ACCESS_TOKEN", "tok-edge-secret-99")
+        .unwrap();
+    secrets
+        .save_key("GROQ_API_KEY", "plain-groq-secret-value-99")
+        .unwrap();
+
+    let sentinel = OfflineSentinel::open(&db_path)
+        .expect("open sentinel")
+        .with_groq_endpoints(
+            format!("http://{addr}/openai/v1/chat/completions"),
+            format!("http://{addr}/openai/v1/audio/transcriptions"),
+        );
+
+    let prompt = "Estado de moto-g31 usando llama-3.3-70b-versatile hacia ws://100.64.0.1:8765/v1/alfred/edge/ws (/data/adb/alfred/offline.db) con plain-groq-secret-value-99 y tok-edge-secret-99";
+    let reply = sentinel
+        .sentinel_chat(&secrets, prompt)
+        .await
+        .expect("sentinel chat");
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let chat_json: serde_json::Value =
+        serde_json::from_slice(&reqs[0].body).expect("parse chat body");
+    let sent_user = chat_json["messages"][1]["content"]
+        .as_str()
+        .expect("user message string");
+
+    for expected_visible in [
+        "moto-g31",
+        "llama-3.3-70b-versatile",
+        "ws://100.64.0.1:8765/v1/alfred/edge/ws",
+        "/data/adb/alfred/offline.db",
+    ] {
+        assert!(
+            sent_user.contains(expected_visible),
+            "user prompt must preserve `{expected_visible}`, got: {sent_user}"
+        );
+        assert!(
+            reply.contains(expected_visible),
+            "reply must preserve `{expected_visible}`, got: {reply}"
+        );
+    }
+
+    for expected_hidden in ["plain-groq-secret-value-99", "tok-edge-secret-99"] {
+        assert!(
+            !sent_user.contains(expected_hidden),
+            "user prompt must redact `{expected_hidden}`, got: {sent_user}"
+        );
+        assert!(
+            !reply.contains(expected_hidden),
+            "reply must redact `{expected_hidden}`, got: {reply}"
+        );
+    }
+}

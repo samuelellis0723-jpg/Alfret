@@ -39,6 +39,7 @@ type PendingAcks = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
 struct SentinelContext {
     sentinel: OfflineSentinel,
     secrets_path: PathBuf,
+    drain_lock: Arc<AsyncMutex<()>>,
 }
 
 /// Resolves the offline sentinel SQLite path from `ALFRED_EDGE_DB_PATH` (in `env_path`
@@ -187,6 +188,7 @@ pub async fn run_daemon_with_sentinel(
         Some(SentinelContext {
             sentinel,
             secrets_path,
+            drain_lock: Arc::new(AsyncMutex::new(())),
         }),
     )
     .await;
@@ -284,7 +286,6 @@ async fn run_session(
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<EdgeMessage>(OUTBOUND_QUEUE_CAP);
     let pending_acks: PendingAcks = Arc::new(Mutex::new(HashMap::new()));
-    let drain_lock = Arc::new(AsyncMutex::new(()));
 
     // Emit initial telemetry snapshot right after connecting.
     let initial_tel = make_telemetry_msg(hw);
@@ -358,7 +359,6 @@ async fn run_session(
                             &outbound_tx,
                             sentinel_ctx,
                             &pending_acks,
-                            &drain_lock,
                         ) {
                             if send_edge_msg(&mut ws_tx, &reply_msg).await.is_err() {
                                 break Ok(SessionExit::ConnectedThenClosed {
@@ -400,7 +400,6 @@ fn handle_incoming_text(
     outbound_tx: &mpsc::Sender<EdgeMessage>,
     sentinel_ctx: Option<&SentinelContext>,
     pending_acks: &PendingAcks,
-    drain_lock: &Arc<AsyncMutex<()>>,
 ) -> Option<EdgeMessage> {
     let msg = serde_json::from_str::<EdgeMessage>(text).ok()?;
     match msg.kind.as_str() {
@@ -416,9 +415,8 @@ fn handle_incoming_text(
                 if let Some(ctx) = sentinel_ctx.cloned() {
                     let tx = outbound_tx.clone();
                     let acks = Arc::clone(pending_acks);
-                    let lock = Arc::clone(drain_lock);
                     tokio::spawn(async move {
-                        let _guard = lock.lock().await;
+                        let _guard = ctx.drain_lock.lock().await;
                         let sentinel_apply = ctx.sentinel.clone();
                         let secrets_path = ctx.secrets_path.clone();
                         let apply_res = tokio::task::spawn_blocking(move || {

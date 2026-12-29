@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -69,11 +69,12 @@ pub enum GateDecision {
     Expired,
 }
 
-/// Per-conversation confirmation gate with strict affirmative matching and TTL expiry.
+/// Per-conversation confirmation gate with strict affirmative matching, `action_id` binding,
+/// queued pending actions, and TTL expiry.
 #[derive(Debug)]
 pub struct ConfirmationGate {
     ttl: Duration,
-    pending: Mutex<HashMap<String, PendingAction>>,
+    pending: Mutex<HashMap<String, VecDeque<PendingAction>>>,
 }
 
 impl Default for ConfirmationGate {
@@ -96,23 +97,33 @@ impl ConfirmationGate {
         }
     }
 
-    /// Stores (or replaces) the pending action for `conv_id` and returns a clone of it.
+    /// Enqueues a pending action for `conv_id` without dropping earlier pending actions.
     pub fn propose(&self, conv_id: &str, mut action: PendingAction) -> PendingAction {
         action.created_at = Instant::now();
         let mut guard = self.pending.lock().expect("confirmation gate mutex poisoned");
-        guard.insert(conv_id.to_string(), action.clone());
+        guard
+            .entry(conv_id.to_string())
+            .or_default()
+            .push_back(action.clone());
         action
     }
 
-    /// Resolves `user_text` against any pending action for `conv_id`.
+    /// Resolves `user_text` against the oldest pending action for `conv_id`.
     ///
-    /// Any pending action is always consumed on resolution: ambiguous or expired responses
-    /// discard the pending action and never execute it.
+    /// The resolved action is always popped from the queue: ambiguous or expired responses
+    /// discard it and never execute it.
     pub fn resolve(&self, conv_id: &str, user_text: &str) -> GateDecision {
         let mut guard = self.pending.lock().expect("confirmation gate mutex poisoned");
-        let Some(action) = guard.remove(conv_id) else {
+        let Some(queue) = guard.get_mut(conv_id) else {
             return GateDecision::NoPending;
         };
+        let Some(action) = queue.pop_front() else {
+            guard.remove(conv_id);
+            return GateDecision::NoPending;
+        };
+        if queue.is_empty() {
+            guard.remove(conv_id);
+        }
 
         if action.created_at.elapsed() > self.ttl {
             return GateDecision::Expired;
@@ -134,20 +145,49 @@ impl ConfirmationGate {
         }
     }
 
-    /// Cancels and discards any pending action for `conv_id`, returning `true` if one existed.
-    pub fn cancel(&self, conv_id: &str) -> bool {
+    /// Resolves a specific pending action bound by `action_id` for `conv_id`.
+    pub fn resolve_by_id(&self, conv_id: &str, action_id: &str, approved: bool) -> GateDecision {
         let mut guard = self.pending.lock().expect("confirmation gate mutex poisoned");
-        guard.remove(conv_id).is_some()
+        let Some(queue) = guard.get_mut(conv_id) else {
+            return GateDecision::NoPending;
+        };
+        let Some(pos) = queue.iter().position(|a| a.id == action_id) else {
+            return GateDecision::NoPending;
+        };
+        let action = queue.remove(pos).expect("valid index");
+        if queue.is_empty() {
+            guard.remove(conv_id);
+        }
+
+        if action.created_at.elapsed() > self.ttl {
+            return GateDecision::Expired;
+        }
+
+        if approved {
+            GateDecision::Approved(action)
+        } else {
+            GateDecision::Cancelled
+        }
     }
 
-    /// Returns the active (non-expired) pending action for `conv_id`, if any.
+    /// Cancels and discards all pending actions for `conv_id`, returning `true` if any existed.
+    pub fn cancel(&self, conv_id: &str) -> bool {
+        let mut guard = self.pending.lock().expect("confirmation gate mutex poisoned");
+        guard.remove(conv_id).is_some_and(|q| !q.is_empty())
+    }
+
+    /// Returns the oldest active (non-expired) pending action for `conv_id`, if any.
     pub fn pending_for(&self, conv_id: &str) -> Option<PendingAction> {
         let mut guard = self.pending.lock().expect("confirmation gate mutex poisoned");
-        let action = guard.get(conv_id)?;
-        if action.created_at.elapsed() > self.ttl {
-            guard.remove(conv_id);
-            return None;
+        let queue = guard.get_mut(conv_id)?;
+        while let Some(front) = queue.front() {
+            if front.created_at.elapsed() > self.ttl {
+                queue.pop_front();
+            } else {
+                return Some(front.clone());
+            }
         }
-        Some(action.clone())
+        guard.remove(conv_id);
+        None
     }
 }

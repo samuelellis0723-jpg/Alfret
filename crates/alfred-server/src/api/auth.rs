@@ -55,10 +55,8 @@ impl TailscaleAuth {
         if has_proxy_headers {
             return false;
         }
-        // In production `into_make_service_with_connect_info::<SocketAddr>` always provides
-        // `ConnectInfo`. In `tower::oneshot` tests without `ConnectInfo`, missing peer info is
-        // treated as loopback only when no proxy/Tailscale headers are present.
-        peer.map(|addr| addr.ip().is_loopback()).unwrap_or(true)
+        // Fail closed: missing ConnectInfo is never treated as loopback.
+        peer.map(|addr| addr.ip().is_loopback()).unwrap_or(false)
     }
 
     pub fn verify_token(headers: &HeaderMap, expected_token: &str) -> bool {

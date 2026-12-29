@@ -3,9 +3,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use alfred_core::ToolCall;
 use alfred_server::api::auth::ALFRED_TOKEN_HEADER;
 use alfred_server::brain::confirm::{ConfirmationGate, GateDecision, PendingAction};
+use alfred_server::brain::SseEvent;
 use alfred_server::config::ServerConfig;
+use alfred_server::vault::{SourceCreate, SourceKind};
 use alfred_server::{build_app, AppState};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -13,6 +16,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 fn test_state(tmp: &TempDir) -> Arc<AppState> {
@@ -41,6 +45,13 @@ fn loopback_connect_info() -> ConnectInfo<SocketAddr> {
     ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41234))
 }
 
+fn remote_connect_info() -> ConnectInfo<SocketAddr> {
+    ConnectInfo(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 12)),
+        41234,
+    ))
+}
+
 #[tokio::test]
 async fn tailscale_proxy_headers_require_token_even_from_loopback() {
     let tmp = TempDir::new().expect("tempdir");
@@ -57,27 +68,54 @@ async fn tailscale_proxy_headers_require_token_even_from_loopback() {
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // 2. Loopback with X-Forwarded-For without X-Alfred-Token -> 403 Forbidden.
+    // 2. Proxy headers (X-Forwarded-For, Forwarded, X-Real-Ip, Tailscale-User-Login) -> 403.
+    for (header, val) in [
+        ("X-Forwarded-For", "100.64.0.12"),
+        ("Forwarded", "for=100.64.0.12"),
+        ("X-Real-Ip", "100.64.0.12"),
+        ("Tailscale-User-Login", "panterita@tailnet.ts.net"),
+    ] {
+        let mut req = Request::builder()
+            .uri("/v1/alfred/brain")
+            .header(header, val)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(loopback_connect_info());
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "header {header} must require token"
+        );
+    }
+
+    // 3. Non-loopback ConnectInfo without token -> 403 Forbidden.
     let mut req = Request::builder()
         .uri("/v1/alfred/brain")
-        .header("X-Forwarded-For", "100.64.0.12")
         .body(Body::empty())
         .unwrap();
-    req.extensions_mut().insert(loopback_connect_info());
+    req.extensions_mut().insert(remote_connect_info());
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // 3. Loopback with Tailscale-User-Login without X-Alfred-Token -> 403 Forbidden.
-    let mut req = Request::builder()
+    // 4. Missing ConnectInfo (fail-closed) without token -> 403 Forbidden.
+    let req = Request::builder()
         .uri("/v1/alfred/brain")
-        .header("Tailscale-User-Login", "panterita@tailnet.ts.net")
         .body(Body::empty())
         .unwrap();
-    req.extensions_mut().insert(loopback_connect_info());
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // 4. Loopback with Tailscale-User-Login + wrong token -> 403 Forbidden.
+    // 5. Missing ConnectInfo WITH valid token -> 200 OK.
+    let req = Request::builder()
+        .uri("/v1/alfred/brain")
+        .header(ALFRED_TOKEN_HEADER, expected_token.clone())
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 6. Loopback with Tailscale-User-Login + wrong token -> 403 Forbidden.
     let mut req = Request::builder()
         .uri("/v1/alfred/brain")
         .header("Tailscale-User-Login", "panterita@tailnet.ts.net")
@@ -88,7 +126,7 @@ async fn tailscale_proxy_headers_require_token_even_from_loopback() {
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // 5. Loopback with Tailscale-User-Login + valid X-Alfred-Token -> 200 OK.
+    // 7. Loopback with Tailscale-User-Login + valid X-Alfred-Token -> 200 OK.
     let mut req = Request::builder()
         .uri("/v1/alfred/brain")
         .header("Tailscale-User-Login", "panterita@tailnet.ts.net")
@@ -121,7 +159,7 @@ fn confirmation_gate_rejects_ambiguous_yes_and_expired_ttl() {
     assert!(gate.pending_for(conv).is_none());
 
     // Strict affirmative within TTL -> Approved.
-    gate.propose(
+    let first = gate.propose(
         conv,
         PendingAction::new(
             "write_note",
@@ -129,11 +167,27 @@ fn confirmation_gate_rejects_ambiguous_yes_and_expired_ttl() {
             json!({"path": "10-Usuario/Perfil.md"}),
         ),
     );
+    let second = gate.propose(
+        conv,
+        PendingAction::new(
+            "write_note",
+            "Actualizar Metas.md",
+            json!({"path": "10-Usuario/Metas.md"}),
+        ),
+    );
+
+    // Proposing a second action must not drop the first; resolve_by_id binds to exact action_id.
+    assert!(matches!(
+        gate.resolve_by_id(conv, "wrong-id", true),
+        GateDecision::NoPending
+    ));
+    match gate.resolve_by_id(conv, &second.id, true) {
+        GateDecision::Approved(action) => assert_eq!(action.id, second.id),
+        other => panic!("expected Approved for second, got {other:?}"),
+    }
     match gate.resolve(conv, "sí") {
-        GateDecision::Approved(action) => {
-            assert_eq!(action.kind, "write_note");
-        }
-        other => panic!("expected Approved, got {other:?}"),
+        GateDecision::Approved(action) => assert_eq!(action.id, first.id),
+        other => panic!("expected Approved for first, got {other:?}"),
     }
     assert!(gate.pending_for(conv).is_none());
 
@@ -156,13 +210,14 @@ fn confirmation_gate_rejects_ambiguous_yes_and_expired_ttl() {
 }
 
 #[tokio::test]
-async fn brain_note_requires_approval_for_protected_user_notes() {
+async fn brain_note_never_bypasses_confirmation_gate_even_with_approved_true() {
     let tmp = TempDir::new().expect("tempdir");
     let state = test_state(&tmp);
     let perfil_path = state.config.vault_root.join("10-Usuario/Perfil.md");
     let before = fs::read_to_string(&perfil_path).expect("read before");
     let app = build_app(state);
 
+    // Even if client sends approved: true directly, protected paths MUST go through ConfirmationGate.
     let mut req = Request::builder()
         .method("POST")
         .uri("/v1/alfred/brain/note")
@@ -170,41 +225,177 @@ async fn brain_note_requires_approval_for_protected_user_notes() {
         .body(Body::from(
             json!({
                 "path": "10-Usuario/Perfil.md",
-                "content": "# Sobrescrito sin permiso",
-                "approved": false
+                "content": "# Actualizado tras confirmar",
+                "approved": true,
+                "conversation_id": "conv-ui"
             })
             .to_string(),
         ))
         .unwrap();
     req.extensions_mut().insert(loopback_connect_info());
 
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["status"], "requires_approval");
+    let action_id = body["action_id"].as_str().expect("action_id").to_string();
+
+    let during = fs::read_to_string(&perfil_path).expect("read during");
+    assert_eq!(before, during, "protected note must not be modified yet");
+
+    // Confirm via /v1/alfred/confirm/conv-ui with matching action_id.
+    let mut confirm_req = Request::builder()
+        .method("POST")
+        .uri("/v1/alfred/confirm/conv-ui")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "approved": true,
+                "action_id": action_id
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    confirm_req.extensions_mut().insert(loopback_connect_info());
+    let confirm_resp = app.oneshot(confirm_req).await.unwrap();
+    assert_eq!(confirm_resp.status(), StatusCode::OK);
 
     let after = fs::read_to_string(&perfil_path).expect("read after");
-    assert_eq!(before, after, "protected note must not be modified");
+    assert_eq!(after, "# Actualizado tras confirmar");
 }
 
 #[tokio::test]
-async fn keys_endpoint_returns_200_with_empty_secret_store() {
+async fn keys_endpoint_handles_empty_gmail_calendar_and_reloads_llm_router() {
     let tmp = TempDir::new().expect("tempdir");
     let state = test_state(&tmp);
     let app = build_app(state);
 
+    // 1. GET /v1/alfred/keys on empty SecretStore -> 200 OK.
     let mut req = Request::builder()
         .uri("/v1/alfred/keys")
         .body(Body::empty())
         .unwrap();
     req.extensions_mut().insert(loopback_connect_info());
-
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["gmail_configured"], false);
     assert_eq!(body["calendar_configured"], false);
     assert!(body["keys"].is_array());
+
+    // 2. POST /v1/alfred/keys with empty Gmail/Calendar and a valid GROQ_API_KEY.
+    let mut post_req = Request::builder()
+        .method("POST")
+        .uri("/v1/alfred/keys")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "keys": {
+                    "GMAIL_ADDRESS": "",
+                    "GMAIL_APP_PASSWORD": "",
+                    "CALENDAR_ICS_URL": "",
+                    "GROQ_API_KEY": "gsk_test_1234567890abcdef"
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    post_req.extensions_mut().insert(loopback_connect_info());
+    let post_resp = app.clone().oneshot(post_req).await.unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let bytes = post_resp.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["gmail_configured"], false);
+    assert_eq!(body["calendar_configured"], false);
+    assert!(body["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == "groq"));
+
+    // 3. GET /health reflects reloaded LlmRouter providers.
+    let health_req = Request::builder()
+        .uri("/health")
+        .body(Body::empty())
+        .unwrap();
+    let health_resp = app.oneshot(health_req).await.unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let bytes = health_resp.into_body().collect().await.unwrap().to_bytes();
+    let health: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(health["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == "groq"));
+}
+
+#[tokio::test]
+async fn orchestrator_tools_use_source_id_and_propose_confirmation_for_protected_notes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state = test_state(&tmp);
+
+    // Create a local directory source in ApiHub.
+    let docs_dir = tmp.path().join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+    fs::write(docs_dir.join("notes.md"), "Alfred local source payload").unwrap();
+
+    let created = state
+        .hub
+        .create_source(SourceCreate {
+            name: "Local Docs".to_string(),
+            kind: Some(SourceKind::LocalDir),
+            url: docs_dir.to_string_lossy().to_string(),
+            description: Some("Local docs".to_string()),
+            method: None,
+            auth_header: None,
+            auth_value: None,
+            enabled: Some(true),
+        })
+        .unwrap();
+
+    let (tx, mut rx) = mpsc::channel(16);
+
+    // 1. query_custom_api using `source_id` matching ApiHub::dynamic_tool_defs().
+    let tc = ToolCall {
+        id: "call-1".to_string(),
+        name: "query_custom_api".to_string(),
+        arguments: json!({
+            "source_id": created.id,
+            "query": "payload"
+        }),
+    };
+    let out = state
+        .orchestrator
+        .run_tool_call("conv-tools", &tc, &tx)
+        .await;
+    assert!(
+        out.contains("Alfred local source payload"),
+        "expected source content in tool output, got: {out}"
+    );
+
+    // 2. write_vault_note on protected 10-Usuario/Perfil.md must propose confirmation, not write.
+    let write_tc = ToolCall {
+        id: "call-2".to_string(),
+        name: "write_vault_note".to_string(),
+        arguments: json!({
+            "path": "10-Usuario/Perfil.md",
+            "content": "# No debería escribirse directo"
+        }),
+    };
+    let write_out = state
+        .orchestrator
+        .run_tool_call("conv-tools", &write_tc, &tx)
+        .await;
+    assert!(write_out.contains("Aprobación requerida"));
+
+    let mut saw_confirm = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, SseEvent::Confirm { .. }) {
+            saw_confirm = true;
+        }
+    }
+    assert!(saw_confirm, "expected SseEvent::Confirm to be emitted");
+    assert!(state.confirm.pending_for("conv-tools").is_some());
 }

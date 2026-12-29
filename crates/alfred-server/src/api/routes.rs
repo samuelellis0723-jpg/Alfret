@@ -15,7 +15,6 @@ use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
-use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
@@ -140,7 +139,6 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .nest("/v1/alfred", protected)
         .fallback_service(static_service)
-        .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -225,6 +223,8 @@ async fn chat_history(
 #[derive(Deserialize)]
 struct ConfirmReq {
     approved: bool,
+    #[serde(default)]
+    action_id: Option<String>,
 }
 
 async fn confirm_action(
@@ -232,8 +232,15 @@ async fn confirm_action(
     Path(conversation_id): Path<String>,
     Json(req): Json<ConfirmReq>,
 ) -> Response {
-    let phrase = if req.approved { "sí" } else { "no" };
-    match state.confirm.resolve(&conversation_id, phrase) {
+    let decision = if let Some(action_id) = req.action_id.as_deref() {
+        state
+            .confirm
+            .resolve_by_id(&conversation_id, action_id, req.approved)
+    } else {
+        let phrase = if req.approved { "sí" } else { "no" };
+        state.confirm.resolve(&conversation_id, phrase)
+    };
+    match decision {
         crate::brain::GateDecision::Approved(action) => {
             match state.orchestrator.execute_pending_action(&action) {
                 Ok(message) => {
@@ -293,14 +300,14 @@ struct WriteNoteReq {
     path: String,
     content: String,
     #[serde(default)]
-    approved: bool,
+    conversation_id: Option<String>,
 }
 
 async fn write_brain_note(
     State(state): State<Arc<AppState>>,
     Json(req): Json<WriteNoteReq>,
 ) -> Response {
-    match state.guard.write_note(&req.path, &req.content, req.approved) {
+    match state.guard.write_note(&req.path, &req.content, false) {
         Ok(WriteOutcome::Written { path }) => (
             StatusCode::OK,
             Json(json!({
@@ -309,15 +316,31 @@ async fn write_brain_note(
             })),
         )
             .into_response(),
-        Ok(WriteOutcome::RequiresApproval { path, reason }) => (
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "status": "requires_approval",
-                "path": path,
-                "reason": reason,
-            })),
-        )
-            .into_response(),
+        Ok(WriteOutcome::RequiresApproval { path, reason }) => {
+            let conv_id = req
+                .conversation_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(default_conv_id);
+            let action = state.confirm.propose(
+                &conv_id,
+                crate::brain::PendingAction::new(
+                    "write_vault_note",
+                    format!("Escribir nota protegida `{path}`"),
+                    json!({ "path": path, "content": req.content }),
+                ),
+            );
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "status": "requires_approval",
+                    "action_id": action.id,
+                    "conversation_id": conv_id,
+                    "path": path,
+                    "reason": reason,
+                })),
+            )
+                .into_response()
+        }
         Err(err) => vault_err_response(err),
     }
 }
@@ -518,23 +541,47 @@ async fn save_keys(
         req.keys.insert(k, v);
     }
 
+    // Validate all entries before mutating or persisting anything.
+    let mut validated = Vec::new();
+    for (k, v) in req.keys {
+        if k == crate::api::auth::ALFRED_ACCESS_TOKEN_KEY {
+            continue;
+        }
+        if k.is_empty() || k.contains('=') || k.contains('\n') || k.contains('\r') {
+            return api_error(StatusCode::BAD_REQUEST, &format!("invalid key `{k}`"));
+        }
+        let trimmed = v.trim().to_string();
+        if trimmed.contains('\n') || trimmed.contains('\r') {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "secret value must not contain newlines",
+            );
+        }
+        validated.push((k, trimmed));
+    }
+
     let mut secrets = match state.secrets.write() {
         Ok(guard) => guard,
         Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "secrets lock poisoned"),
     };
 
-    for (k, v) in req.keys {
-        if k == crate::api::auth::ALFRED_ACCESS_TOKEN_KEY {
-            continue;
-        }
-        let res = if v.trim().is_empty() {
+    let mut mutated = false;
+    for (k, v) in validated {
+        let res = if v.is_empty() {
             secrets.delete_key(&k)
         } else {
-            secrets.save_key(&k, v.trim())
+            secrets.save_key(&k, &v)
         };
         if let Err(err) = res {
+            // Best-effort router reload if any earlier key was already persisted.
+            if mutated {
+                if let Ok(mut router_guard) = state.router.write() {
+                    *router_guard = LlmRouter::from_secrets(&secrets);
+                }
+            }
             return api_error(StatusCode::BAD_REQUEST, &err.to_string());
         }
+        mutated = true;
     }
 
     let new_router = LlmRouter::from_secrets(&secrets);

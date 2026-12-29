@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alfred_core::{ChatMessage, ChatRequest, LlmDelta, LlmRouter, Role, SafetyGuard, SecretStore, ToolCall, ToolDef};
@@ -73,7 +73,7 @@ pub enum SseEvent {
 /// confirmation gating, and SQLite conversation persistence.
 #[derive(Clone)]
 pub struct BrainOrchestrator {
-    db_path: PathBuf,
+    db: Arc<Mutex<Connection>>,
     pub vault: VaultService,
     pub guard: VaultGuard,
     pub hub: ApiHub,
@@ -83,7 +83,7 @@ pub struct BrainOrchestrator {
 }
 
 impl BrainOrchestrator {
-    /// Initializes SQLite (WAL mode) and creates a new [`BrainOrchestrator`].
+    /// Initializes SQLite (WAL mode + `busy_timeout = 5000`) and creates a new [`BrainOrchestrator`].
     pub fn new(
         db_path: impl Into<PathBuf>,
         vault: VaultService,
@@ -100,7 +100,7 @@ impl BrainOrchestrator {
         let conn = open_db(&db_path)?;
         init_schema(&conn)?;
         Ok(Self {
-            db_path,
+            db: Arc::new(Mutex::new(conn)),
             vault,
             guard,
             hub,
@@ -112,7 +112,7 @@ impl BrainOrchestrator {
 
     /// Returns persisted messages for `conv_id` in chronological order.
     pub fn chat_history(&self, conv_id: &str) -> Result<Vec<StoredMessage>, OrchestratorError> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, conversation_id, role, content, created_at
              FROM messages
@@ -184,7 +184,7 @@ impl BrainOrchestrator {
         role: &str,
         content: &str,
     ) -> Result<(), OrchestratorError> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
         let now = now_unix_secs();
         conn.execute(
             "INSERT INTO conversations (id, title, created_at, updated_at)
@@ -289,10 +289,11 @@ impl BrainOrchestrator {
             GateDecision::NoPending => {}
         }
 
-        // 2. Build graph-first system prompt + dynamic skills/sources + onboarding interview mode.
+        // 2. Build graph-first system prompt + dynamic skills/sources.
+        // VaultService::build_system_prompt already injects onboarding interview instructions when pending.
         let skills_summary = self.hub.active_skills_summary().unwrap_or_default();
         let sources_prompt = self.hub.enabled_sources_prompt();
-        let mut system_prompt = match self.vault.build_system_prompt(
+        let system_prompt = match self.vault.build_system_prompt(
             user_message,
             &skills_summary,
             &sources_prompt,
@@ -307,15 +308,6 @@ impl BrainOrchestrator {
                 return;
             }
         };
-
-        if onboarding_pending {
-            system_prompt.push_str(
-                "\n\n## Modo Entrevista de Onboarding\n\
-                `10-Usuario/Perfil.md`, `Metas.md` o `Preferencias.md` aún tienen pendientes de entrevista.\n\
-                Si el usuario inicia conversación general o pide empezar, haz preguntas breves y concretas (máximo 2-3 a la vez) para conocer su perfil, metas y preferencias.\n\
-                Cuando tengas información lista para guardar en `10-Usuario/`, usa `write_vault_note` (el sistema pedirá confirmación explícita al usuario antes de escribir).",
-            );
-        }
 
         // 3. Build conversation history + tool definitions.
         let mut messages = vec![ChatMessage {
@@ -430,7 +422,7 @@ impl BrainOrchestrator {
                     })
                     .await;
 
-                let raw_output = self.execute_tool(conv_id, &tc, tx).await;
+                let raw_output = self.run_tool_call(conv_id, &tc, tx).await;
                 let extra_secrets = self
                     .secrets
                     .read()
@@ -466,7 +458,8 @@ impl BrainOrchestrator {
             .await;
     }
 
-    async fn execute_tool(
+    /// Executes a single LLM tool call (vault or dynamic API hub) and emits any confirmation events.
+    pub async fn run_tool_call(
         &self,
         conv_id: &str,
         tc: &ToolCall,
@@ -531,7 +524,8 @@ impl BrainOrchestrator {
             "query_custom_api" => {
                 let source = tc
                     .arguments
-                    .get("source")
+                    .get("source_id")
+                    .or_else(|| tc.arguments.get("source"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let query = tc
@@ -588,6 +582,7 @@ fn builtin_vault_tools() -> Vec<ToolDef> {
 fn open_db(path: &PathBuf) -> Result<Connection, rusqlite::Error> {
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(conn)
 }

@@ -71,6 +71,32 @@ impl SecretStore {
         })
     }
 
+    /// Merges non-empty `KEY=VALUE` pairs from an external `.env` file into memory
+    /// without changing the backing `keys.env` path or overwriting existing keys with empty values.
+    pub fn merge_env_file(&mut self, path: &Path) -> Result<(), SecretError> {
+        if !path.is_file() {
+            return Ok(());
+        }
+        let raw = fs::read_to_string(path)?;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cleaned = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+            let Some((k, v)) = cleaned.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = unquote(v.trim());
+            if key.is_empty() || val.trim().is_empty() {
+                continue;
+            }
+            self.entries.insert(key.to_string(), val.to_string());
+        }
+        Ok(())
+    }
+
     /// Retrieves the secret value for `key`, if present.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.entries.get(key).map(String::as_str)

@@ -471,3 +471,30 @@ async fn orchestrator_tools_use_source_id_and_propose_confirmation_for_protected
     assert!(saw_confirm, "expected SseEvent::Confirm to be emitted");
     assert!(state.confirm.pending_for("conv-tools").is_some());
 }
+
+#[tokio::test]
+async fn app_state_loads_credentials_from_env_file_when_configured() {
+    let tmp = TempDir::new().expect("tempdir");
+    let env_file = tmp.path().join("backend.env");
+    fs::write(
+        &env_file,
+        "OPENROUTER_API_KEY=sk-or-v1-testdotenv9876543210\nOPENROUTER_MODEL=deepseek/deepseek-v4.1-flash-1214\nGROQ_API_KEY=\n",
+    )
+    .expect("write env");
+
+    let mut cfg = ServerConfig::with_roots(
+        tmp.path().join("vault"),
+        tmp.path().join("cfg"),
+        "127.0.0.1:0".to_string(),
+        tmp.path().join("static"),
+    );
+    cfg.env_file = Some(env_file);
+    fs::create_dir_all(&cfg.vault_root).expect("vault dir");
+
+    let state = Arc::new(AppState::new(cfg).expect("AppState with env_file"));
+    let providers = state.router.read().unwrap().configured_providers();
+    assert!(
+        providers.iter().any(|p| p == "openrouter"),
+        "expected openrouter provider from .env, got {providers:?}"
+    );
+}

@@ -37,6 +37,9 @@ impl AppState {
     /// Initializes all server services from [`ServerConfig`].
     pub fn new(config: ServerConfig) -> Result<Self, AppInitError> {
         let mut secrets_store = SecretStore::load(&config.keys_path)?;
+        if let Some(env_path) = &config.env_file {
+            secrets_store.merge_env_file(env_path)?;
+        }
         let access_token = ensure_access_token(&mut secrets_store)?;
         let llm_router = LlmRouter::from_secrets(&secrets_store);
 

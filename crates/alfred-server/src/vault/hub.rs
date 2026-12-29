@@ -1,6 +1,7 @@
 use std::collections::HashSet;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -654,9 +655,7 @@ impl ApiHub {
 
         SafetyGuard::validate_public_url(&src.url)?;
         let q = query.trim();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()?;
+        let client = build_safe_http_client()?;
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -951,7 +950,15 @@ fn save_json_atomic_0600<T: Serialize>(path: &Path, items: &[T]) -> Result<(), V
     }
     let tmp = path.with_extension("tmp");
     let json = serde_json::to_string_pretty(items)?;
-    fs::write(&tmp, json)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(json.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     fs::rename(&tmp, path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -1082,4 +1089,82 @@ fn percent_decode(s: &str) -> String {
     url::form_urlencoded::parse(format!("k={s}").as_bytes())
         .find_map(|(k, v)| if k == "k" { Some(v.into_owned()) } else { None })
         .unwrap_or_else(|| s.to_string())
+}
+
+fn build_safe_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        match SafetyGuard::validate_public_url(attempt.url().as_str()) {
+            Ok(_) => attempt.follow(),
+            Err(err) => attempt.error(err),
+        }
+    });
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(policy)
+        .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn redirect_to_loopback_is_blocked() {
+        let secret_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secret_addr = secret_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = secret_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nTOP_SECRET_LOCAL";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{secret_addr}/secret\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = build_safe_http_client().unwrap();
+        let res = client.get(format!("http://{redirect_addr}/")).send().await;
+        assert!(
+            res.is_err(),
+            "expected SSRF redirect to loopback to be blocked, got: {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_to_metadata_is_blocked() {
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = build_safe_http_client().unwrap();
+        let res = client.get(format!("http://{redirect_addr}/")).send().await;
+        assert!(
+            res.is_err(),
+            "expected SSRF redirect to metadata IP to be blocked, got: {res:?}"
+        );
+    }
 }

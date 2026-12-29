@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Alfred">
+  <rect width="128" height="128" rx="28" fill="#16181A" />
+  <rect x="8" y="8" width="112" height="112" rx="22" fill="none" stroke="#C79A4B" stroke-opacity="0.45" stroke-width="2" />
+  <path d="M64 28L34 96h12l7.5-18h21L82 96h12L64 28zm0 21.5L71.2 67H56.8L64 49.5z" fill="#ECEAE4" />
+  <circle cx="64" cy="94" r="4.5" fill="#C79A4B" />
+</svg>

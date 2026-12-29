@@ -1,0 +1,90 @@
+:root {
+  color-scheme: dark;
+
+  /* Paleta base: grafito sereno + alabastro + latón envejecido */
+  --surface-ink: #16181A;
+  --surface-panel: #1F2225;
+  --surface-control: #272B2F;
+  --surface-control-hover: #30353A;
+  --surface-user-msg: #252A2F;
+
+  --ink-primary: #ECEAE4;
+  --ink-secondary: #A4A9AE;
+  --ink-tertiary: #7D848B;
+  --ink-on-accent: #16181A;
+
+  --accent-brass: #C79A4B;
+  --accent-brass-hover: #D4AA5E;
+  --accent-brass-soft: rgba(199, 154, 75, 0.16);
+
+  --signal-ok: #5FA881;
+  --signal-ok-soft: rgba(95, 168, 129, 0.14);
+  --signal-warn: #D9A043;
+  --signal-warn-soft: rgba(217, 160, 67, 0.14);
+  --signal-err: #D96B63;
+  --signal-err-soft: rgba(217, 107, 99, 0.15);
+
+  --border-subtle: rgba(236, 234, 228, 0.09);
+  --border-strong: rgba(236, 234, 228, 0.17);
+
+  /* Tipografía offline-first */
+  --font-sans: system-ui, -apple-system, 'Noto Sans', 'Liberation Sans', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Liberation Mono', ui-monospace, 'DejaVu Sans Mono', monospace;
+
+  --text-title: clamp(1.2rem, 1.08rem + 0.45vw, 1.45rem);
+  --text-heading: 1.025rem;
+  --text-body: 0.96rem;
+  --text-small: 0.875rem;
+  --text-caption: 0.8rem;
+
+  /* Espaciado y geometría */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  --sidebar-width: 232px;
+  --topbar-height: 56px;
+  --bottomnav-height: 64px;
+  --touch-min: 44px;
+
+  --transition-fast: 140ms ease;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --surface-ink: #ECEEF0;
+    --surface-panel: #F7F8F9;
+    --surface-control: #FFFFFF;
+    --surface-control-hover: #E5E8EC;
+    --surface-user-msg: #E2E6EA;
+
+    --ink-primary: #1B1F23;
+    --ink-secondary: #4D555E;
+    --ink-tertiary: #68717A;
+    --ink-on-accent: #FFFFFF;
+
+    --accent-brass: #8C6420;
+    --accent-brass-hover: #735117;
+    --accent-brass-soft: rgba(140, 100, 32, 0.12);
+
+    --signal-ok: #2D7550;
+    --signal-ok-soft: rgba(45, 117, 80, 0.11);
+    --signal-warn: #8E6214;
+    --signal-warn-soft: rgba(142, 98, 20, 0.11);
+    --signal-err: #AE3E37;
+    --signal-err-soft: rgba(174, 62, 55, 0.11);
+
+    --border-subtle: rgba(27, 31, 35, 0.1);
+    --border-strong: rgba(27, 31, 35, 0.2);
+  }
+}

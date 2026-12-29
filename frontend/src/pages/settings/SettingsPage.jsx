@@ -3,6 +3,8 @@ import { useAlfred } from '../../context/AlfredContext.jsx';
 import {
   checkAuth,
   clearStoredToken,
+  getEdgePairing,
+  getEdgeStatus,
   getKeys,
   getStoredToken,
   saveKeys,
@@ -29,6 +31,20 @@ const OPTIONAL_FIELDS = [
   { key: 'CALENDAR_ICS_URL', label: 'CALENDAR_ICS_URL', secret: false, placeholder: 'https://.../calendar.ics' },
 ];
 
+function formatEdgeTelemetry(telemetry) {
+  if (!telemetry || typeof telemetry !== 'object') {
+    return 'Sin telemetría reciente.';
+  }
+  const entries = Object.entries(telemetry);
+  if (entries.length === 0) {
+    return 'Sin telemetría reciente.';
+  }
+  return entries
+    .slice(0, 6)
+    .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+    .join(' · ');
+}
+
 export default function SettingsPage() {
   const { voiceStatus, refreshStatus } = useAlfred();
   const [summary, setSummary] = useState(null);
@@ -43,6 +59,12 @@ export default function SettingsPage() {
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState('');
   const [pairingNotice, setPairingNotice] = useState('');
+
+  const [edgeStatus, setEdgeStatus] = useState(null);
+  const [edgePairing, setEdgePairing] = useState(null);
+  const [edgePairingLoading, setEdgePairingLoading] = useState(false);
+  const [edgePairingError, setEdgePairingError] = useState('');
+  const [edgeCopyNotice, setEdgeCopyNotice] = useState('');
 
   const loadKeys = useCallback(async () => {
     setLoadingKeys(true);
@@ -60,6 +82,57 @@ export default function SettingsPage() {
   useEffect(() => {
     loadKeys();
   }, [loadKeys]);
+
+  const loadEdgeStatus = useCallback(async () => {
+    try {
+      const data = await getEdgeStatus();
+      setEdgeStatus(data);
+    } catch {
+      // No bloquear Ajustes si edge/status aún no está disponible
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    getEdgeStatus()
+      .then((data) => {
+        if (active) setEdgeStatus(data);
+      })
+      .catch(() => {
+        // Silencioso si no hay conexión o sesión autorizada
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleLoadEdgePairing = async () => {
+    if (edgePairingLoading) return;
+    setEdgePairingLoading(true);
+    setEdgePairingError('');
+    setEdgeCopyNotice('');
+    try {
+      const data = await getEdgePairing();
+      setEdgePairing(data);
+      loadEdgeStatus();
+    } catch (err) {
+      setEdgePairingError(
+        err?.message || 'No se pudo generar el código QR de emparejamiento.'
+      );
+    } finally {
+      setEdgePairingLoading(false);
+    }
+  };
+
+  const handleCopyEdgeText = async (text, label) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard?.writeText(text);
+      setEdgeCopyNotice(`${label} copiado al portapapeles.`);
+    } catch {
+      setEdgeCopyNotice(`No se pudo copiar automáticamente; copia ${label} de forma manual.`);
+    }
+  };
 
   const metaFor = (keyName) =>
     summary?.keys?.find((k) => k.key === keyName) || {
@@ -302,13 +375,118 @@ export default function SettingsPage() {
             </span>
           </div>
           <div className="kv-row">
-            <span className="field-label">Edge TTS</span>
-            <span className={`state-tag ${tts?.enabled ? 'ok' : ''}`}>
-              {tts?.enabled ? 'Habilitado' : 'Deshabilitado'}
-              {tts?.cache_dir ? ` (${tts.cache_dir})` : ''}
+            <span className="field-label">Kokoro-82M (local offline)</span>
+            <span className={`state-tag ${tts?.ready ? 'ok' : 'warn'}`}>
+              {tts?.ready ? 'Listo' : 'No listo'}
+              {Array.isArray(tts?.voices_installed)
+                ? ` (${tts.voices_installed.length} ${
+                    tts.voices_installed.length === 1 ? 'voz' : 'voces'
+                  }${tts.voices_installed.length > 0 ? `: ${tts.voices_installed.join(', ')}` : ''})`
+                : ''}
             </span>
           </div>
         </div>
+      </section>
+
+      <section className="section-block">
+        <h2 className="section-title">Motorola Moto G31 (alfred-edge) y emparejamiento QR</h2>
+        <p className="section-desc">
+          Túnel WebSocket <code className="mono">/v1/alfred/edge/ws</code> protegido por Tailscale para telemetría, capturas offline y órdenes confirmadas.
+        </p>
+        <div className="kv-list">
+          <div className="kv-row">
+            <span className="field-label">Estado del enlace</span>
+            <span className={`state-tag ${edgeStatus?.connected ? 'ok' : 'warn'}`}>
+              {edgeStatus?.connected
+                ? `Conectado (${edgeStatus.device || 'moto-g31'})`
+                : 'Desconectado'}
+            </span>
+          </div>
+          <div className="kv-row">
+            <span className="field-label">Telemetría</span>
+            <span className="state-tag mono">
+              {formatEdgeTelemetry(edgeStatus?.telemetry)}
+            </span>
+          </div>
+        </div>
+        <div className="pairing-actions">
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={edgePairingLoading}
+            onClick={handleLoadEdgePairing}
+          >
+            {edgePairingLoading
+              ? 'Generando QR...'
+              : edgePairing
+                ? 'Actualizar QR'
+                : 'Mostrar QR de emparejamiento'}
+          </button>
+          {edgePairing && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setEdgePairing(null);
+                setEdgeCopyNotice('');
+              }}
+            >
+              Ocultar QR
+            </button>
+          )}
+        </div>
+        {edgePairingError && (
+          <div className="banner banner-err" role="alert">
+            <span>{edgePairingError}</span>
+          </div>
+        )}
+        {edgeCopyNotice && (
+          <div className="banner banner-ok" role="status">
+            <span>{edgeCopyNotice}</span>
+          </div>
+        )}
+        {edgePairing && (
+          <div className="edge-qr-panel">
+            {typeof edgePairing.qr_data_uri === 'string' &&
+              edgePairing.qr_data_uri.startsWith('data:image/svg+xml;') && (
+                <img
+                  src={edgePairing.qr_data_uri}
+                  alt="Código QR de emparejamiento para Motorola Moto G31"
+                  className="edge-qr-image"
+                />
+              )}
+            <div className="edge-qr-meta">
+              <div className="field">
+                <span className="field-label">Endpoint WebSocket</span>
+                <code className="confirm-path">{edgePairing.ws_url}</code>
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    onClick={() => handleCopyEdgeText(edgePairing.ws_url, 'ws_url')}
+                  >
+                    Copiar ws_url
+                  </button>
+                </div>
+              </div>
+              <div className="field">
+                <span className="field-label">
+                  Configuración en <code className="mono">/data/adb/alfred/keys.env</code>
+                </span>
+                <pre className="query-output mono">{edgePairing.env_snippet}</pre>
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    onClick={() => handleCopyEdgeText(edgePairing.env_snippet, 'keys.env')}
+                  >
+                    Copiar keys.env
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       <section className="section-block">

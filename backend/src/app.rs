@@ -8,6 +8,7 @@ use crate::config::ServerConfig;
 use crate::middlewares::ensure_access_token;
 use crate::routes::build_router;
 use crate::services::brain::{BrainOrchestrator, ConfirmationGate, OrchestratorError};
+use crate::services::edge::EdgeHub;
 use crate::services::integrations::WebTools;
 use crate::services::noca::{NocaControllers, SkydiveSession};
 use crate::services::vault::{ApiHub, VaultGuard, VaultService};
@@ -32,6 +33,7 @@ pub struct AppState {
     pub confirm: Arc<ConfirmationGate>,
     pub noca: NocaControllers,
     pub web: WebTools,
+    pub edge: Arc<EdgeHub>,
     pub skydive: SkydiveSession,
     pub router: Arc<RwLock<LlmRouter>>,
     pub secrets: Arc<RwLock<SecretStore>>,
@@ -52,6 +54,7 @@ impl AppState {
         let confirm = Arc::new(ConfirmationGate::new());
         let noca = NocaControllers::new();
         let web = WebTools::new();
+        let edge = Arc::new(EdgeHub::new());
         let router = Arc::new(RwLock::new(llm_router));
         let secrets = Arc::new(RwLock::new(secrets_store));
         let skydive = SkydiveSession::new(noca.computer.clone())
@@ -67,7 +70,8 @@ impl AppState {
             Arc::clone(&secrets),
         )?
         .with_noca(noca.clone())
-        .with_web(web.clone());
+        .with_web(web.clone())
+        .with_edge(Arc::clone(&edge));
 
         Ok(Self {
             config,
@@ -79,6 +83,7 @@ impl AppState {
             confirm,
             noca,
             web,
+            edge,
             skydive,
             router,
             secrets,

@@ -212,6 +212,14 @@ export function getVoiceStatus() {
   return requestJson('/v1/alfred/voice/status');
 }
 
+export function getEdgeStatus() {
+  return requestJson('/v1/alfred/edge/status');
+}
+
+export function getEdgePairing() {
+  return requestJson('/v1/alfred/edge/pairing');
+}
+
 export function transcribeAudio(wavBlob, filename = 'utterance.wav') {
   const form = new FormData();
   form.append('audio', wavBlob, filename);

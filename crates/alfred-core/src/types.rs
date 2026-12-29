@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Role of a participant in a chat conversation.
@@ -115,10 +117,19 @@ pub struct EdgeReply {
     pub data: Option<serde_json::Value>,
 }
 
-/// Synchronization payload sent from an edge device.
+/// Synchronization payload sent between the PC hub and an edge device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgeSyncPayload {
+    #[serde(default)]
     pub source: String,
+    #[serde(default)]
     pub notes: Vec<String>,
+    #[serde(default)]
     pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groq_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groq_model: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vault_snapshot: BTreeMap<String, String>,
 }

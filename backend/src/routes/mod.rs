@@ -8,8 +8,8 @@ use tower_http::trace::TraceLayer;
 
 use crate::app::AppState;
 use crate::controllers::{
-    brain_controller, chat_controller, health_controller, keys_controller, skills_controller,
-    skydive_controller, voice_controller,
+    brain_controller, chat_controller, edge_controller, health_controller, keys_controller,
+    skills_controller, skydive_controller, voice_controller,
 };
 use crate::middlewares::tailscale_auth_middleware;
 
@@ -65,6 +65,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/skydive/start", post(skydive_controller::skydive_start))
         .route("/skydive/stop", post(skydive_controller::skydive_stop))
         .route("/skydive/step", post(skydive_controller::skydive_step))
+        .route("/edge/ws", get(edge_controller::edge_ws))
+        .route("/edge/status", get(edge_controller::edge_status))
+        .route("/edge/pairing", get(edge_controller::edge_pairing))
+        .route("/edge/rpc", post(edge_controller::edge_rpc))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             tailscale_auth_middleware,

@@ -2,7 +2,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use alfred_core::{ChatMessage, ChatRequest, LlmDelta, LlmRouter, Role, SafetyGuard, SecretStore, ToolCall, ToolDef};
+use alfred_core::{
+    ChatMessage, ChatRequest, EdgeCommand, LlmDelta, LlmRouter, Role, SafetyGuard, SecretStore,
+    ToolCall, ToolDef,
+};
 use futures_util::StreamExt;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -12,6 +15,10 @@ use tokio::sync::mpsc;
 
 use crate::config::database::open_and_init_db;
 use crate::services::brain::confirm::{ConfirmationGate, GateDecision, PendingAction};
+use crate::services::edge::{
+    is_safe_action, is_sensitive_action, EdgeHub, DEFAULT_EDGE_DEVICE, DEFAULT_EDGE_RPC_TIMEOUT,
+    SAFE_EDGE_ACTIONS, SENSITIVE_EDGE_ACTIONS,
+};
 use crate::services::integrations::{CalendarClient, GmailClient, IntegrationError, WebTools};
 use crate::services::noca::{NocaControllers, NocaError, PowerAction};
 use crate::services::vault::{ApiHub, VaultGuard, VaultService, WriteOutcome};
@@ -88,6 +95,7 @@ pub struct BrainOrchestrator {
     pub confirm: Arc<ConfirmationGate>,
     pub noca: NocaControllers,
     pub web: WebTools,
+    pub edge: Arc<EdgeHub>,
     pub router: Arc<RwLock<LlmRouter>>,
     pub secrets: Arc<RwLock<SecretStore>>,
 }
@@ -113,6 +121,7 @@ impl BrainOrchestrator {
             confirm,
             noca: NocaControllers::new(),
             web: WebTools::new(),
+            edge: Arc::new(EdgeHub::new()),
             router,
             secrets,
         })
@@ -130,11 +139,18 @@ impl BrainOrchestrator {
         self
     }
 
+    /// Replaces the [`EdgeHub`] instance used by this orchestrator.
+    pub fn with_edge(mut self, edge: Arc<EdgeHub>) -> Self {
+        self.edge = edge;
+        self
+    }
+
     /// Returns all tool definitions exposed to the LLM router for the current state.
     pub fn tool_defs(&self) -> Vec<ToolDef> {
         let mut tools = builtin_vault_tools();
         tools.extend(builtin_noca_tools());
         tools.extend(builtin_integration_tools());
+        tools.extend(builtin_edge_tools());
         tools.extend(self.hub.dynamic_tool_defs());
         tools
     }
@@ -273,6 +289,30 @@ impl BrainOrchestrator {
                 };
                 let msg = gmail.execute_approved_send(action).await?;
                 Ok(msg)
+            }
+            "edge_command" => {
+                let cmd_action = action
+                    .payload
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let args = action
+                    .payload
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let cmd = EdgeCommand {
+                    action: cmd_action.clone(),
+                    args,
+                };
+                match self.edge.send_rpc(cmd, DEFAULT_EDGE_RPC_TIMEOUT).await {
+                    Ok(reply) => Ok(serde_json::to_string(&reply).unwrap_or(reply.message)),
+                    Err(err) => Ok(format!(
+                        "No se pudo ejecutar `{cmd_action}` en {DEFAULT_EDGE_DEVICE}: {err}"
+                    )),
+                }
             }
             other => Ok(format!("Acción `{other}` confirmada, sin manejador registrado.")),
         }
@@ -844,6 +884,66 @@ impl BrainOrchestrator {
                     Err(err) => format!("Error consultando calendario: {err}"),
                 }
             }
+            "edge_telemetry" => {
+                let status = self.edge.status();
+                serde_json::to_string(&status).unwrap_or_default()
+            }
+            "edge_command" => {
+                let action_norm = tc
+                    .arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let args = tc
+                    .arguments
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+
+                if is_sensitive_action(&action_norm) {
+                    let pending = PendingAction::new(
+                        "edge_command",
+                        format!("Ejecutar acción táctil `{action_norm}` en {DEFAULT_EDGE_DEVICE}"),
+                        json!({
+                            "action": action_norm,
+                            "args": args,
+                        }),
+                    );
+                    let action = self.confirm.propose(conv_id, pending);
+                    let reason = "Las acciones táctiles o de texto en el teléfono requieren confirmación explícita".to_string();
+                    let _ = tx
+                        .send(SseEvent::Confirm {
+                            id: action.id,
+                            kind: action.kind,
+                            description: action.description,
+                            path: DEFAULT_EDGE_DEVICE.to_string(),
+                            reason: reason.clone(),
+                        })
+                        .await;
+                    return format!(
+                        "Aprobación requerida para acción táctil `{action_norm}` en {DEFAULT_EDGE_DEVICE} ({reason}). Espera la confirmación explícita del usuario."
+                    );
+                }
+
+                if !is_safe_action(&action_norm) {
+                    return format!(
+                        "Acción edge inválida `{action_norm}`. Seguras: {}. Sensibles (con confirmación): {}.",
+                        SAFE_EDGE_ACTIONS.join(", "),
+                        SENSITIVE_EDGE_ACTIONS.join(", ")
+                    );
+                }
+
+                let cmd = EdgeCommand {
+                    action: action_norm,
+                    args,
+                };
+                match self.edge.send_rpc(cmd, DEFAULT_EDGE_RPC_TIMEOUT).await {
+                    Ok(reply) => serde_json::to_string(&reply).unwrap_or(reply.message),
+                    Err(err) => format!("Error ejecutando comando edge: {err}"),
+                }
+            }
             other => format!("Herramienta desconocida: `{other}`"),
         }
     }
@@ -1003,6 +1103,48 @@ fn builtin_integration_tools() -> Vec<ToolDef> {
                 "properties": {
                     "days_ahead": { "type": "integer", "description": "Días hacia adelante a consultar (por defecto 7)." }
                 }
+            }),
+        },
+    ]
+}
+
+fn builtin_edge_tools() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "edge_telemetry".to_string(),
+            description: "Consulta en modo solo lectura el estado de conexión y última telemetría del Motorola Moto G31 (alfred-edge).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        ToolDef {
+            name: "edge_command".to_string(),
+            description: "Envía un comando al Motorola Moto G31 (alfred-edge). Comandos seguros directos: telemetry, ui_tree, flashlight, vibrate, volume, media. Acciones táctiles sensibles (tap, swipe, text_input) siempre solicitan confirmación explícita.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "telemetry",
+                            "ui_tree",
+                            "flashlight",
+                            "vibrate",
+                            "volume",
+                            "media",
+                            "tap",
+                            "swipe",
+                            "text_input"
+                        ],
+                        "description": "Acción a ejecutar o proponer en el dispositivo edge."
+                    },
+                    "args": {
+                        "type": "object",
+                        "description": "Argumentos JSON opcionales para el comando."
+                    }
+                },
+                "required": ["action"]
             }),
         },
     ]

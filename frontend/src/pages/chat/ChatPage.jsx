@@ -15,6 +15,7 @@ import {
 } from '../../components/ui/Icons.jsx';
 import { useAlfred } from '../../context/AlfredContext.jsx';
 import useHandsFreeVad from '../../hooks/useHandsFreeVad.js';
+import useSkydive from '../../hooks/useSkydive.js';
 import useTtsPlayer from '../../hooks/useTtsPlayer.js';
 import useWakeLock from '../../hooks/useWakeLock.js';
 import {
@@ -91,6 +92,7 @@ export default function ChatPage() {
   const [autoSpeak, setAutoSpeak] = useState(false);
   const [openMenu, setOpenMenu] = useState(null); // 'plus' | 'voice' | null
   const [sheetMode, setSheetMode] = useState('default'); // 'default' | 'minimized' | 'expanded'
+  const [dismissedSkydiveSummary, setDismissedSkydiveSummary] = useState('');
 
   const abortRef = useRef(null);
   const scrollRef = useRef(null);
@@ -103,8 +105,14 @@ export default function ChatPage() {
 
   const tts = useTtsPlayer();
   const wakeLock = useWakeLock();
+  const skydive = useSkydive();
   const isMobileLayout = useIsMobileLayout();
   const isSheetMinimized = isMobileLayout && sheetMode === 'minimized';
+  const showSkydiveSummary =
+    Boolean(skydive.lastSummary) &&
+    skydive.lastSummary !== dismissedSkydiveSummary &&
+    !skydive.blockedReason &&
+    !skydive.error;
 
   useEffect(() => {
     autoSpeakRef.current = autoSpeak;
@@ -412,6 +420,30 @@ export default function ChatPage() {
           )}
           <button
             type="button"
+            className={`btn btn-compact${skydive.active ? ' btn-active' : ''}`}
+            aria-pressed={skydive.active}
+            disabled={skydive.busy}
+            onClick={skydive.active ? skydive.stop : skydive.start}
+            title={
+              skydive.active
+                ? 'Detener Modo Pantalla en vivo (Esc)'
+                : 'Activar Modo Pantalla en vivo con protección de contraseñas'
+            }
+          >
+            {skydive.active ? 'Detener Pantalla' : 'Modo Pantalla'}
+          </button>
+          {skydive.active && (
+            <button
+              type="button"
+              className="btn btn-compact"
+              disabled={skydive.busy}
+              onClick={() => skydive.step()}
+            >
+              {skydive.busy ? 'Analizando…' : 'Analizar pantalla'}
+            </button>
+          )}
+          <button
+            type="button"
             className={`btn btn-compact${wakeLock.active ? ' btn-active' : ''}`}
             aria-pressed={wakeLock.active}
             disabled={!wakeLock.supported}
@@ -579,11 +611,46 @@ export default function ChatPage() {
             </div>
           </div>
 
-          {(error || vad.error || tts.error || toolStatus) && (
+          {(error ||
+            vad.error ||
+            tts.error ||
+            skydive.error ||
+            skydive.blockedReason ||
+            showSkydiveSummary ||
+            toolStatus) && (
             <div className="chat-live-banners">
               {(error || vad.error) && (
                 <div className="banner banner-err" role="alert">
                   <span>{error || vad.error}</span>
+                </div>
+              )}
+
+              {(skydive.error || skydive.blockedReason) && (
+                <div className="banner banner-err" role="alert">
+                  <span>
+                    {skydive.error ||
+                      'Captura de pantalla bloqueada por seguridad.'}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-compact btn-ghost banner-dismiss"
+                    onClick={skydive.clearError}
+                  >
+                    Cerrar
+                  </button>
+                </div>
+              )}
+
+              {showSkydiveSummary && (
+                <div className="banner banner-brass" role="status">
+                  <span>{skydive.lastSummary}</span>
+                  <button
+                    type="button"
+                    className="btn btn-compact btn-ghost banner-dismiss"
+                    onClick={() => setDismissedSkydiveSummary(skydive.lastSummary)}
+                  >
+                    Cerrar
+                  </button>
                 </div>
               )}
 

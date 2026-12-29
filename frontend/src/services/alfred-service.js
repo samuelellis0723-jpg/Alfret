@@ -232,3 +232,49 @@ export async function speakText({ text, voice, signal }) {
   });
   return response.blob();
 }
+
+export function getSkydiveStatus() {
+  return requestJson('/v1/alfred/skydive/status');
+}
+
+export function startSkydive() {
+  return requestJson('/v1/alfred/skydive/start', { method: 'POST' });
+}
+
+export function stopSkydive() {
+  return requestJson('/v1/alfred/skydive/stop', { method: 'POST' });
+}
+
+export async function stepSkydive({ prompt } = {}) {
+  const response = await fetch('/v1/alfred/skydive/step', {
+    method: 'POST',
+    headers: buildHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(prompt ? { prompt } : {}),
+  });
+
+  if (!response.ok) {
+    let message = `Error HTTP ${response.status}`;
+    let requiresToken = response.status === 403;
+    let blocked = false;
+    let blockedReason = null;
+    try {
+      const data = await response.json();
+      if (data?.error) message = data.error;
+      if (data?.requires_token) requiresToken = true;
+      if (data?.blocked !== undefined) blocked = Boolean(data.blocked);
+      if (typeof data?.blocked_reason === 'string' && data.blocked_reason) {
+        blockedReason = data.blocked_reason;
+      }
+    } catch {
+      // Conservar mensaje HTTP
+    }
+    const err = new Error(message);
+    err.status = response.status;
+    err.requiresToken = requiresToken;
+    err.blocked = blocked;
+    err.blockedReason = blockedReason;
+    throw err;
+  }
+
+  return response.json();
+}

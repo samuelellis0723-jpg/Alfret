@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod computer;
+pub mod skydive;
 pub mod terminal;
 
 use std::os::unix::fs::PermissionsExt;
@@ -7,6 +8,9 @@ use std::path::PathBuf;
 
 pub use browser::BrowserController;
 pub use computer::{AtSpiSummary, ComputerController, PowerAction, SystemStatus};
+pub use skydive::{
+    SkydiveBlocked, SkydiveError, SkydiveFrame, SkydiveSession, SkydiveStatus, SkydiveStepResult,
+};
 pub use terminal::{TerminalController, TerminalOutput, DEFAULT_TERMINAL_TIMEOUT, MAX_TERMINAL_OUTPUT_BYTES};
 use thiserror::Error;
 

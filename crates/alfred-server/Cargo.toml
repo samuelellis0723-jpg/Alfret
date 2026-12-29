@@ -7,13 +7,23 @@ license.workspace = true
 [dependencies]
 alfred-core = { path = "../alfred-core" }
 chrono = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+hound = "3.5"
+# Pinned to rc.12 because transcribe-rs 0.3.12 calls Session::builder() with 0 args (changed in ort rc.15).
+ort = "=2.0.0-rc.12"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+symphonia = { version = "0.5", features = ["wav", "ogg", "mkv", "isomp4", "pcm", "vorbis", "mp3", "aac", "flac"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+transcribe-rs = { version = "0.3.12", features = ["onnx", "vad-silero"] }
 url = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
